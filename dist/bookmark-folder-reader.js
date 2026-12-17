@@ -2,7 +2,8 @@
 // MAIN world: use the logged-in Web client's configuration. Never export credentials.
 (() => {
     const host = window;
-    if (host.__xOriginalBookmarkFolders?.version === 11)
+    const version = 12;
+    if (host.__xOriginalBookmarkFolders?.version === version)
         return;
     const request = window.fetch.bind(window);
     let headers;
@@ -200,15 +201,19 @@
     // X intermittently answers folder reads with GraphQL code 29 "Timeout" (HTTP 200).
     // Reads are idempotent, so retry those with backoff; mutations are never resent.
     const transient = (errors) => errors.length > 0 && errors.every(error => String(error?.extensions?.code ?? error?.code) === '29');
-    async function json(url, init, stage, usable) {
-        const delays = init.method && init.method !== 'GET' ? [] : [500, 1500, 3000];
+    const hasFolderItems = (body) => Array.isArray(body?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items);
+    async function json(url, init, stage, usable, check) {
+        const delays = init.method && init.method !== 'GET' ? [] : [500, 1500, 3000, 6000];
         for (let attempt = 0;; attempt++) {
+            check();
             try {
                 return await jsonOnce(url, init, stage, usable);
             }
             catch (error) {
-                if (!(error instanceof TransientError) || attempt >= delays.length)
+                if (!(error instanceof TransientError) || !delays.length)
                     throw error;
+                if (attempt >= delays.length)
+                    throw new Error(`${error.message}。Xの応答が回復してから再試行してください。`);
                 await new Promise(resolve => setTimeout(resolve, delays[attempt]));
             }
         }
@@ -395,7 +400,7 @@
                     if (cursor)
                         variables.cursor = cursor;
                     const { url, init } = folderListRequest(config, variables);
-                    const body = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url) }, 'フォルダ一覧取得', value => Array.isArray(value?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items));
+                    const body = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ一覧取得', hasFolderItems, check);
                     check();
                     checkViewer(body);
                     const slice = body.data?.viewer?.user_results?.result?.bookmark_collections_slice;
@@ -438,7 +443,7 @@
             const endpoint = new URL(config.url);
             const mutationHeaders = requestHeaders(endpoint);
             const queryId = config.queryId ?? (endpoint.origin === location.origin ? routeId(endpoint) : undefined);
-            const body = await json(config.url, { method: 'POST', credentials: 'include', headers: mutationHeaders, body: JSON.stringify({ variables: { bookmark_collection_id: folderId, tweet_id: postId }, features: config.features, queryId }) }, 'フォルダ登録', value => value?.data?.bookmark_collection_tweet_put === 'Done');
+            const body = await json(config.url, { method: 'POST', credentials: 'include', headers: mutationHeaders, body: JSON.stringify({ variables: { bookmark_collection_id: folderId, tweet_id: postId }, features: config.features, queryId }) }, 'フォルダ登録', value => value?.data?.bookmark_collection_tweet_put === 'Done', check);
             check();
             if (body.data?.bookmark_collection_tweet_put !== 'Done')
                 throw new Error('指定フォルダへの登録を確認できません。Xで状態を確認して再試行してください。');
@@ -450,13 +455,14 @@
                 for (let page = 0; page < 100; page++) {
                     check();
                     const { url, init } = folderListRequest(listConfig, { tweet_id: postId, ...(cursor ? { cursor } : {}) });
-                    const verified = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ登録確認', value => Array.isArray(value?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items));
+                    const verified = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ登録確認', hasFolderItems, check);
                     check();
                     checkViewer(verified);
                     const slice = verified.data?.viewer?.user_results?.result?.bookmark_collections_slice;
                     const folder = Array.isArray(slice?.items) ? slice.items.find((item) => item.id === folderId) : undefined;
-                    if (folder?.contains_requested_tweet === true)
-                        return { ok: true, verified: true };
+                    if (folder?.contains_requested_tweet === true) {
+                        return { ok: true, verified: true, ...(typeof folder.name === 'string' ? { folderName: folder.name } : {}), templates: publicTemplates() };
+                    }
                     if (folder)
                         break;
                     cursor = slice?.slice_info?.next_cursor ?? slice?.next_cursor;
@@ -478,7 +484,7 @@
             busy = false;
         }
     };
-    host.__xOriginalBookmarkFolders.version = 11;
+    host.__xOriginalBookmarkFolders.version = version;
     host.__xOriginalBookmarkOnDetail = async (id, csrf) => {
         const initial = session();
         const isTarget = () => location.pathname.match(/\/status\/(\d+)\/?$/)?.[1] === id;

@@ -99,6 +99,32 @@ test('an observed API folder list keeps POST variables and uses the verified API
   assert.deepEqual(JSON.parse(h.calls[1].init.body), { ...payload, variables: { count: 5, cursor: 'next' } });
   assert.ok(!JSON.stringify(result).includes('api-csrf'));
 });
+test('an API folder GET retries with the verified API CSRF and stops if the account changes during backoff', async () => {
+  const h = folderReader();
+  const endpoint = 'https://api.x.com/graphql/LIST_NATIVE/BookmarkFoldersSlice';
+  await h.window.fetch(endpoint, { headers: h.headers });
+  h.calls.length = 0;
+  const delays = [];
+  h.context.setTimeout = (callback, ms) => {
+    if (ms === 15000) return setTimeout(callback, ms);
+    delays.push(ms);
+    if (ms === 1500) h.document.cookie = 'twid=u%3D43; ct0=csrf-test';
+    return setTimeout(callback, 0);
+  };
+  const timeout = { body: { errors: [{ extensions: { code: 29 }, message: 'Timeout' }] } };
+  h.replies.push(timeout, timeout, { body: list([]) });
+  const result = await h.window.__xOriginalBookmarkFolders('list', 'csrf-test', '', '', {}, '42', undefined, 'api-csrf');
+  assert.equal(result.ok, false);
+  assert.match(result.error, /アカウント/);
+  assert.deepEqual(delays, [500, 1500]);
+  assert.equal(h.calls.length, 2);
+  for (const call of h.calls) {
+    assert.equal(new URL(call.url).origin, 'https://api.x.com');
+    assert.equal(call.init.headers.get('x-csrf-token'), 'api-csrf');
+    assert.equal(call.init.headers.get('x-client-transaction-id'), null);
+    assert.equal(call.init.cache, 'no-store');
+  }
+});
 test('post detail clicks only the native add control and waits for X to confirm', async () => {
   for (const scenario of ['saved', 'success', 'failure']) {
     const h = folderReader();
@@ -160,15 +186,24 @@ test('refusals identify the stage, HTTP status and X code without exposing crede
 test('X code 29 timeouts on folder reads are retried, but mutations are not resent', async () => {
   const timeout = { body: { errors: [{ code: 29, message: 'Timeout: Unspecified' }] } };
   const h = folderReader(); await h.learn();
+  const delays = [];
+  h.context.setTimeout = (callback, ms) => {
+    if (ms === 15000) return setTimeout(callback, ms);
+    delays.push(ms);
+    return setTimeout(callback, 0);
+  };
   h.replies.push(timeout, timeout, { body: list([{ id: '10', name: '資料' }]) });
   assert.equal((await h.run('list')).folders[0].id, '10'); assert.equal(h.calls.length, 3);
   h.calls.length = 0;
   h.replies.push({ body: { data: { bookmark_collection_tweet_put: 'Done' } } }, timeout, { body: list([{ id: '10', name: '資料', contains_requested_tweet: true }]) });
   assert.equal((await h.run('add', '10', '202')).verified, true); assert.equal(h.calls.length, 3);
   h.calls.length = 0;
-  h.replies.push(timeout, timeout, timeout, timeout);
+  delays.length = 0;
+  h.replies.push(timeout, timeout, timeout, timeout, timeout);
   const exhausted = await h.run('list');
-  assert.equal(exhausted.ok, false); assert.match(exhausted.error, /フォルダ一覧取得.*code 29/); assert.equal(h.calls.length, 4);
+  assert.equal(exhausted.ok, false); assert.match(exhausted.error, /フォルダ一覧取得.*code 29.*回復/); assert.equal(h.calls.length, 5);
+  assert.deepEqual(delays, [500, 1500, 3000, 6000]);
+  assert.ok(h.calls.every(call => call.init.cache === 'no-store'));
   h.calls.length = 0; h.replies.length = 0;
   h.replies.push(timeout);
   assert.equal((await h.run('add', '10', '202')).ok, false); assert.equal(h.calls.length, 1);
@@ -283,8 +318,10 @@ test('worker settings and registration use verified login and sender tab, keepin
   assert.equal(listed.ok, true);
   const selected = await h.request({ type: 'SET_BOOKMARK_FOLDER', tabId: 1, account: listed.account, folderId: '10' }, optionsSender);
   assert.equal(selected.selected.name, '資料');
+  calls.length = 0;
   const saved = await h.request({ type: 'SPECIAL_SAVE_FOLDER', postId: '202', tabId: 999, folderId: '999' }, postSender);
   assert.equal(saved.ok, true); assert.equal(saved.configured, true);
+  assert.deepEqual(calls.map(call => call.args[0]), ['add']);
   const mutation = calls.at(-1); assert.equal(mutation.target.tabId, 1); assert.equal(mutation.args[2], '10'); assert.equal(mutation.args[3], '202');
   assert.equal(h.calls.length, 0);
 });
@@ -343,14 +380,20 @@ test('public operation templates work on a different X tab without transferring 
   assert.equal((await foreign.window.__xOriginalBookmarkFolders('add', 'csrf-test', '10', '202', forged)).ok, false);
   assert.equal(foreign.calls.length, 0);
 });
-test('deleted folders and an account change in the worker never trigger registration', async () => {
+test('a rejected destination and an account change in the worker are reported as failures', async () => {
   const { h, calls } = folderWorker();
   const listed = await h.request({ type: 'LIST_BOOKMARK_FOLDERS', tabId: 1 }, optionsSender);
   await h.request({ type: 'SET_BOOKMARK_FOLDER', tabId: 1, account: listed.account, folderId: '10' }, optionsSender);
-  h.chrome.scripting.executeScript = async options => { if (options.files) return []; calls.push(options); return [{ result: { ok: true, folders: [] } }]; };
+  h.chrome.scripting.executeScript = async options => {
+    if (options.files) return [];
+    calls.push(options);
+    return [{ result: { ok: false, error: 'Xのフォルダ登録に失敗しました。' } }];
+  };
   calls.length = 0;
-  assert.equal((await h.request({ type: 'SPECIAL_SAVE_FOLDER', postId: '202' }, postSender)).ok, false);
-  assert.equal(calls.filter(call => call.args[0] === 'add').length, 0);
+  const rejected = await h.request({ type: 'SPECIAL_SAVE_FOLDER', postId: '202' }, postSender);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error, /フォルダ登録に失敗/);
+  assert.deepEqual(calls.map(call => call.args[0]), ['add']);
   h.chrome.scripting.executeScript = async options => { if (options.files) return []; h.auth = 'different-account'; return [{ result: { ok: true, folders: [{ id: '10', name: '資料' }] } }]; };
   assert.equal((await h.request({ type: 'LIST_BOOKMARK_FOLDERS', tabId: 1 }, optionsSender)).ok, false);
 });
