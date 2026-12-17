@@ -3,8 +3,59 @@ const assert = require('node:assert/strict');
 const vm = require('node:vm');
 const fs = require('node:fs');
 const { harness, page, flush } = require('./harness.cjs');
+const dec17 = require('./fixtures/bookmarks-x-web-dec17.cjs');
 const url = (id = 'IMAGE', format = 'jpg') => `https://pbs.twimg.com/media/${id}?format=${format}&name=orig`;
 const start = h => h.request({ type: 'SAVE_ALL_VISIBLE_IMAGES', tabId: 1 });
+
+test('Dec 17 bookmark pages attach quoted media to the source and preserve pagination', () => {
+  const h = harness();
+  const first = h.context.parseBookmarkPage(dec17.first);
+  const second = h.context.parseBookmarkPage(dec17.second);
+  assert.deepEqual([first.posts, first.cursor, first.ended, first.issues.length], [1, 'sample-next', false, 0]);
+  assert.deepEqual(Array.from(first.media, item => [item.mediaId, item.postId]), [['sample-a', '101'], ['sample-quote', '201']]);
+  assert.deepEqual([second.posts, second.media.length, second.ended], [1, 1, true]);
+});
+test('Dec 17 successful rereads reconcile only confirmed prior warnings and skip saved media', async () => {
+  const original = harness();
+  original.pages.push(page(['sample-a']));
+  await start(original); await original.done();
+  const preserved = ['未対応の投稿項目: tweet-333', '投稿 333: 引用投稿の画像を確認できません。', '未対応のタイムライン命令: undefined'];
+  original.store.imageSaveJob.issues = ['未対応の投稿項目: tweet-101', '投稿 101: 引用投稿の画像を確認できません。', ...preserved];
+  const h = harness(original.store);
+  h.pages.push(dec17.first, dec17.second);
+  await start(h);
+  const status = await h.done();
+  assert.deepEqual([status.job.rounds, status.job.endedBy, status.stats.skipped, status.stats.success], [2, 'timeline-end', 1, 2]);
+  assert.deepEqual(Array.from(status.job.issues), []);
+  assert.deepEqual(Array.from(status.job.notListed), preserved.slice(0, 2));
+  assert.match(status.job.resolvedNotes[0], /発生元は未特定/);
+  assert.deepEqual(h.calls.map(call => call.url).sort(), [url('sample-b'), url('sample-quote')]);
+});
+test('Dec 17 does not accept media from a conflicting quote or a mismatched tweet entry', () => {
+  const h = harness();
+  const data = structuredClone(dec17.first);
+  const entry = data.data.bookmark_timeline_v2.timeline.instructions[0].entries[0];
+  entry.content.itemContent.tweet_results.result.quoted_tweet_results.result.rest_id = '222';
+  const result = h.context.parseBookmarkPage(data);
+  assert.deepEqual(Array.from(result.media, item => item.mediaId), ['sample-a']);
+  assert.ok(result.issues.includes('投稿 101: 引用投稿の画像を確認できません。'));
+  assert.deepEqual(Array.from(result.verifiedBookmarkEntryIds), ['tweet-101']);
+  assert.deepEqual(Array.from(result.verifiedQuotePostIds), []);
+  entry.entry_id = 'tweet-333';
+  const mismatch = h.context.parseBookmarkPage(data);
+  assert.equal(mismatch.media.length, 0);
+  assert.equal(mismatch.posts, 0);
+  assert.ok(mismatch.issues.includes('未対応の投稿項目: tweet-333'));
+});
+test('Dec 17 unidentified bookmark instruction cannot be covered by a termination marker', () => {
+  const h = harness();
+  const data = structuredClone(dec17.second);
+  data.data.bookmark_timeline_v2.timeline.instructions.push({}, { __typename: 'TimelineTerminateTimeline', direction: 'Bottom' });
+  const result = h.context.parseBookmarkPage(data);
+  assert.equal(result.posts, 1);
+  assert.equal(result.ended, false);
+  assert.ok(result.issues.includes('未対応のタイムライン命令: undefined（キー: なし）'));
+});
 
 test('media identity and original URL normalize legacy and query formats', () => {
   const h = harness();
@@ -218,23 +269,29 @@ test('late-loading image URL is collected without scrolling and its warning reso
   const result = await h.done();
   assert.equal(result.stats.success, 1);
   assert.ok(!result.job.issues.some(issue => issue.includes('読み込まれていない画像')));
-  assert.ok(h.injections.every(call => call.world === 'MAIN' || call.args.length === 1));
+  assert.ok(h.injections.every(call => !call.func || call.world === 'MAIN' || call.args.length === 1));
 });
 test('actual injected DOM reader uses currentSrc and restricts collection to primary post articles', async () => {
   const h = harness();
-  const article = { querySelectorAll: selector => selector === 'img' ? [{ currentSrc: url('REAL'), getAttribute: () => url('STALE') }] : selector.includes('removeBookmark') ? [{ closest: () => article }] : [], querySelector: () => null };
+  const article = { querySelectorAll: selector => selector === 'img' ? [{ currentSrc: url('REAL'), getAttribute: () => url('STALE') }] : selector.includes('removeBookmark') ? [{ closest: () => article }] : selector === 'a[href]' ? [{ href: 'https://x.com/alice/status/101', closest: () => article, querySelector: tag => tag === 'time' ? {} : null }] : [], querySelector: () => null };
   const recommendation = { querySelectorAll: selector => selector === 'img' ? [{ currentSrc: url('UNBOOKMARKED') }] : [], querySelector: () => null };
   const root = { querySelector: selector => selector.includes('aria-selected') ? { textContent: 'ブックマーク' } : null, querySelectorAll: () => [article, recommendation] };
   h.context.document = { querySelector: selector => selector.includes('AccountSwitcher') ? null : root };
+  h.context.document.cookie = 'twid=u%3D42; ct0=first';
   h.context.location = { href: h.snap.pageUrl, pathname: '/i/history' };
   h.context.performance = { timeOrigin: 1 };
   h.context.window = { scrollY: 123, innerHeight: 900, scrollBy: () => { throw new Error('scroll is forbidden'); } };
   h.context.document.documentElement = { scrollHeight: 5000 };
-  h.chrome.scripting.executeScript = async options => [{ result: await options.func(...options.args) }];
+  h.chrome.scripting.executeScript = async options => options.files ? [] : options.world === 'MAIN' ? [{ result: { posts: [] } }] : [{ result: await options.func(...options.args) }];
   const result = await h.context.snapshot(1);
   assert.equal(result.urls.length, 1); assert.equal(result.urls[0], url('REAL'));
   assert.equal(result.excludedPosts, 1);
   assert.equal(h.context.window.scrollY, 123);
+  assert.equal(JSON.parse(result.scope)[2], 'twid:42');
+  h.context.document.cookie = 'twid=u%3D42; ct0=refreshed';
+  assert.equal((await h.context.snapshot(1)).scope, result.scope);
+  h.context.document.cookie = 'twid=u%3D43; ct0=refreshed';
+  assert.notEqual((await h.context.snapshot(1)).scope, result.scope);
 });
 
 test('current-post route enriches a one-image DOM with all four native photo URLs', async () => {

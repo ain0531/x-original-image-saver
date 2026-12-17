@@ -15,6 +15,7 @@ function folderReader() {
     return { ok: !reply.status || reply.status < 400, status: reply.status ?? 200, clone: () => ({ json: async () => reply.body ?? {} }), json: async () => reply.body ?? {}, text: async () => reply.text ?? '' };
   } };
   const context = vm.createContext({ window, document, location: { href: 'https://x.com/home', origin: 'https://x.com' }, performance: { getEntriesByType: () => [] }, XMLHttpRequest: XHR, URL, Headers, Request, AbortController, setTimeout, clearTimeout });
+  vm.runInContext(fs.readFileSync('dist/post-dom.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync('dist/bookmark-folder-reader.js', 'utf8'), context);
   const headers = { authorization: 'Bearer private-token', 'x-csrf-token': 'csrf-test', 'x-client-transaction-id': 'must-not-replay' };
   const learn = async () => {
@@ -25,6 +26,44 @@ function folderReader() {
   return { window, document, context, calls, replies, headers, learn, run: (operation, folder, post) => window.__xOriginalBookmarkFolders(operation, 'csrf-test', folder, post) };
 }
 const list = (items, cursor) => ({ data: { viewer: { user_results: { result: { bookmark_collections_slice: { items, next_cursor: cursor } } } } } });
+
+test('observed x-web folder timeout is reported only for its own login and post without sending a request', async () => {
+  const h = folderReader();
+  const url = 'https://api.x.com/graphql/OBSERVED/bookmarksAddToFolderQuery?variables=%7B%22tweetId%22%3A%22202%22%7D';
+  const timeout = { body: { data: { viewer_v2: {} }, errors: [{ code: 29, message: 'Timeout: Unspecified' }] } };
+  const observe = async (reply, headers = h.headers) => {
+    h.replies.push(reply);
+    await h.window.fetch(url, { headers });
+    await flush();
+    h.calls.length = 0;
+  };
+  await observe(timeout);
+  const failure = await h.run('add', '10', '202');
+  assert.equal(failure.ok, false);
+  assert.match(failure.error, /X標準のフォルダ取得がタイムアウト.*code 29/);
+  assert.doesNotMatch(failure.error, /private-token|csrf-test/);
+  assert.doesNotMatch((await h.run('add', '10', '303')).error, /code 29/);
+  assert.doesNotMatch((await h.run('list')).error, /code 29/);
+  await observe({ body: { data: {} } });
+  assert.doesNotMatch((await h.run('add', '10', '202')).error, /code 29/);
+  await observe(timeout, { ...h.headers, 'x-guest-token': 'guest' });
+  assert.doesNotMatch((await h.run('add', '10', '202')).error, /code 29/);
+  await observe(timeout);
+  h.document.cookie = 'twid=u%3D43; ct0=csrf-test';
+  assert.doesNotMatch((await h.run('add', '10', '202')).error, /code 29/);
+  assert.equal(h.calls.length, 0);
+});
+
+test('the native account-wide folder read can report a timeout without exposing data or replaying it', async () => {
+  const h = folderReader();
+  h.replies.push({ body: { errors: [{ extensions: { code: 29 } }] } });
+  await h.window.fetch('https://api.x.com/graphql/OBSERVED/bookmarksAddToFolderFoldersQuery?variables=%7B%7D', { headers: h.headers });
+  await flush();
+  const result = await h.run('list');
+  assert.equal(result.ok, false);
+  assert.match(result.error, /X標準のフォルダ取得がタイムアウト.*code 29/);
+  assert.equal(h.calls.length, 1);
+});
 
 test('folder reader paginates native list without exposing credentials or transaction IDs', async () => {
   const h = folderReader(); await h.learn();
@@ -43,6 +82,22 @@ test('folder mutation sends only requested post and folder, preserving native fe
   assert.equal(request.init.method, 'POST'); assert.equal(payload.queryId, 'ADD_NATIVE');
   assert.deepEqual(payload.variables, { bookmark_collection_id: '10', tweet_id: '202' });
   assert.equal(payload.features.native, true);
+});
+test('an observed API folder list keeps POST variables and uses the verified API CSRF', async () => {
+  const h = folderReader();
+  const endpoint = 'https://api.x.com/graphql/LIST_NATIVE/BookmarkFoldersSlice';
+  const payload = { variables: { count: 5 }, features: { native: true }, queryId: 'LIST_NATIVE' };
+  await h.window.fetch(endpoint, { method: 'POST', headers: h.headers, body: JSON.stringify(payload) });
+  h.calls.length = 0;
+  assert.equal((await h.run('list')).ok, false);
+  assert.equal(h.calls.length, 0);
+  h.replies.push({ body: list([{ id: '10', name: '資料' }], 'next') }, { body: list([]) });
+  const result = await h.window.__xOriginalBookmarkFolders('list', 'csrf-test', '', '', {}, '', undefined, 'api-csrf');
+  assert.equal(result.ok, true);
+  assert.equal(h.calls[1].init.headers.get('x-csrf-token'), 'api-csrf');
+  assert.equal(h.calls[1].init.headers.get('x-client-transaction-id'), null);
+  assert.deepEqual(JSON.parse(h.calls[1].init.body), { ...payload, variables: { count: 5, cursor: 'next' } });
+  assert.ok(!JSON.stringify(result).includes('api-csrf'));
 });
 test('post detail clicks only the native add control and waits for X to confirm', async () => {
   for (const scenario of ['saved', 'success', 'failure']) {

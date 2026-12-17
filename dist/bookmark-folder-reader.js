@@ -2,14 +2,15 @@
 // MAIN world: use the logged-in Web client's configuration. Never export credentials.
 (() => {
     const host = window;
-    if (host.__xOriginalBookmarkFolders?.version === 9)
+    if (host.__xOriginalBookmarkFolders?.version === 11)
         return;
     const request = window.fetch.bind(window);
     let headers;
     let account = '';
     const configs = new Map();
+    const folderReads = new Map();
     const nativeBookmarks = new Map();
-    const publicTemplates = () => Object.fromEntries([...configs].map(([operation, config]) => [operation, { url: config.url, variables: typeof config.variables.count === 'number' ? { count: config.variables.count } : {}, features: config.features }]));
+    const publicTemplates = () => Object.fromEntries([...configs].map(([operation, config]) => [operation, { ...config, variables: typeof config.variables.count === 'number' ? { count: config.variables.count } : {} }]));
     const cookie = (name) => document.cookie.split(';').map(part => part.trim()).find(part => part.startsWith(name + '='))?.slice(name.length + 1) ?? '';
     const session = () => cookie('twid') + ':' + cookie('ct0');
     const userId = () => { try {
@@ -22,6 +23,7 @@
         account = next;
         headers = undefined;
         configs.clear();
+        folderReads.clear();
         nativeBookmarks.clear();
     } };
     function bookmarkTicket(raw, body) {
@@ -45,12 +47,39 @@
     const operationOf = (raw) => {
         try {
             const url = new URL(raw, location.href);
-            return url.origin === location.origin ? url.pathname.match(/^\/i\/api\/graphql\/[A-Za-z0-9_-]+\/([A-Za-z0-9_]+)$/)?.[1] : undefined;
+            if (url.username || url.password || url.hash)
+                return;
+            if (url.origin === location.origin)
+                return /^\/i\/api\/graphql\/[\w-]+\/(\w+)$/.exec(url.pathname)?.[1];
+            if (url.origin === 'https://api.x.com')
+                return /^\/(?:i\/api\/)?graphql\/[\w-]+\/(\w+)$/.exec(url.pathname)?.[1];
         }
         catch {
             return;
         }
     };
+    const routeId = (url) => /\/([\w-]+)\/\w+$/.exec(url.pathname)?.[1];
+    function folderReadKey(raw, captured, method) {
+        if (method !== 'GET' || !cookie('ct0') || captured.get('x-csrf-token') !== cookie('ct0') ||
+            !captured.get('authorization')?.startsWith('Bearer ') || captured.has('x-guest-token') || captured.has('x-act-as-user-id'))
+            return;
+        const operation = operationOf(raw);
+        if (operation !== 'bookmarksAddToFolderQuery' && operation !== 'bookmarksAddToFolderFoldersQuery')
+            return;
+        const url = new URL(raw, location.href);
+        if (url.origin !== 'https://api.x.com')
+            return;
+        try {
+            const variables = JSON.parse(url.searchParams.get('variables') ?? '{}');
+            if (!variables || typeof variables !== 'object' || Array.isArray(variables))
+                return;
+            if (operation === 'bookmarksAddToFolderFoldersQuery')
+                return Object.keys(variables).length === 0 ? '' : undefined;
+            if (typeof variables?.tweetId === 'string' && /^\d+$/.test(variables.tweetId))
+                return variables.tweetId;
+        }
+        catch { /* Only a known native read can inform the diagnostic. */ }
+    }
     function capture(raw, captured, body) {
         reset();
         const operation = operationOf(raw);
@@ -66,15 +95,17 @@
             const payload = typeof body === 'string' ? JSON.parse(body) : undefined;
             const variables = payload?.variables ?? JSON.parse(url.searchParams.get('variables') ?? '{}');
             const features = payload?.features ?? (url.searchParams.has('features') ? JSON.parse(url.searchParams.get('features')) : undefined);
-            configs.set(operation, { url: url.origin + url.pathname, variables, features });
+            const queryId = payload?.queryId === routeId(url) ? payload.queryId : undefined;
+            configs.set(operation, { url: url.origin + url.pathname, variables, features, ...(payload ? { method: 'POST', queryId } : {}) });
         }
         catch { /* Invalid native payload is not a usable template. */ }
     }
     window.fetch = async (input, init) => {
         const raw = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
         const before = session();
+        const at = Date.now();
         let body = init?.body;
-        if (body === undefined && input instanceof Request && input.method === 'POST' && ['bookmarkTweetToFolder', 'CreateBookmark'].includes(operationOf(raw) ?? '')) {
+        if (body === undefined && input instanceof Request && input.method === 'POST' && ['BookmarkFoldersSlice', 'bookmarkTweetToFolder', 'CreateBookmark'].includes(operationOf(raw) ?? '')) {
             try {
                 body = await input.clone().text();
             }
@@ -100,8 +131,21 @@
             ticket?.fail(new Error('Xの通常ブックマーク通信が失敗しました。'));
             throw error;
         }
-        if (response.ok && before === session())
-            capture(raw, new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined)), body);
+        if (response.ok && before === session()) {
+            const captured = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+            capture(raw, captured, body);
+            const key = folderReadKey(raw, captured, (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase());
+            if (key !== undefined)
+                void response.clone().json().then(body => {
+                    reset();
+                    if (before !== account || (folderReads.get(key)?.at ?? 0) > at)
+                        return;
+                    folderReads.delete(key);
+                    folderReads.set(key, { at, timedOut: Array.isArray(body?.errors) && transient(body.errors) });
+                    while (folderReads.size > 20)
+                        folderReads.delete(folderReads.keys().next().value);
+                }).catch(() => { });
+        }
         return response;
     };
     const nativeOpen = XMLHttpRequest.prototype.open, nativeHeader = XMLHttpRequest.prototype.setRequestHeader, nativeSend = XMLHttpRequest.prototype.send;
@@ -176,7 +220,7 @@
         try {
             const requestHeaders = new Headers(init.headers);
             requestHeaders.set('content-type', 'application/json');
-            const response = await request(url, { ...init, headers: requestHeaders, signal: controller.signal });
+            const response = await request(url, { ...init, headers: requestHeaders, signal: controller.signal, redirect: 'error' });
             let body;
             try {
                 body = await response.json();
@@ -198,6 +242,15 @@
         finally {
             clearTimeout(timer);
         }
+    }
+    function folderListRequest(config, variables) {
+        const url = new URL(config.url);
+        if (config.method === 'POST')
+            return { url, init: { method: 'POST', body: JSON.stringify({ variables, features: config.features, queryId: config.queryId }) } };
+        url.searchParams.set('variables', JSON.stringify(variables));
+        if (config.features)
+            url.searchParams.set('features', JSON.stringify(config.features));
+        return { url, init: {} };
     }
     async function discover(required) {
         if (configs.has(required) && headers)
@@ -265,7 +318,7 @@
         }
     }
     let busy = false;
-    host.__xOriginalBookmarkFolders = async (operation, expectedCsrf, folderId, postId, templates, expectedUserId, nativeHeaders) => {
+    host.__xOriginalBookmarkFolders = async (operation, expectedCsrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf) => {
         if (busy)
             return { ok: false, error: 'フォルダ操作中です。完了してから再試行してください。' };
         busy = true;
@@ -293,6 +346,15 @@
                 if (viewer !== undefined && (typeof viewer !== 'string' || viewer !== userId()))
                     throw new Error('Xが別アカウントのフォルダ一覧を返しました。登録を停止しました。');
             };
+            const requestHeaders = (url) => {
+                const selected = new Headers(headers);
+                if (url.origin === 'https://api.x.com') {
+                    if (!apiCsrf)
+                        throw new Error('XのAPIとページのログイン・アカウントが一致しません。');
+                    selected.set('x-csrf-token', apiCsrf);
+                }
+                return selected;
+            };
             check();
             // Only public operation metadata is cached. Observed authentication is
             // supplied separately after the background verifies this login's scope.
@@ -303,15 +365,23 @@
                 const features = seed.features;
                 if (features && (typeof features !== 'object' || Object.values(features).some(value => typeof value !== 'boolean')))
                     continue;
-                configs.set(name, { url: new URL(seed.url, location.href).origin + new URL(seed.url, location.href).pathname, variables: typeof seed.variables?.count === 'number' ? { count: seed.variables.count } : {}, features });
+                const url = new URL(seed.url, location.href);
+                const queryId = seed.queryId === routeId(url) ? seed.queryId : undefined;
+                configs.set(name, { url: url.origin + url.pathname, variables: typeof seed.variables?.count === 'number' ? { count: seed.variables.count } : {}, features, method: seed.method === 'POST' ? 'POST' : undefined, queryId });
             }
             if (operation !== 'list' && operation !== 'add')
                 throw new Error('フォルダ操作が不正です。');
             await discover(operation === 'list' ? 'BookmarkFoldersSlice' : 'bookmarkTweetToFolder');
             check();
+            const config = configs.get(operation === 'list' ? 'BookmarkFoldersSlice' : 'bookmarkTweetToFolder');
+            if (!config && ['', postId ?? ''].some(key => {
+                const read = folderReads.get(key);
+                return read?.timedOut && Date.now() - read.at < 300000;
+            })) {
+                throw new Error('X標準のフォルダ取得がタイムアウトしました（code 29）。Xでフォルダ一覧が表示されてから再試行してください。');
+            }
             if (!headers)
                 throw new Error('Xの認証情報を自動取得できませんでした。ログイン状態を確認して再取得してください。');
-            const config = configs.get(operation === 'list' ? 'BookmarkFoldersSlice' : 'bookmarkTweetToFolder');
             if (!config)
                 throw new Error('Xのフォルダ操作情報を自動取得できませんでした。Xのページを再読み込みして再試行してください。');
             if (operation === 'list') {
@@ -319,15 +389,13 @@
                 let cursor;
                 for (let page = 0; page < 100; page++) {
                     check();
-                    const url = new URL(config.url), variables = { ...config.variables };
+                    const variables = { ...config.variables };
                     delete variables.cursor;
                     delete variables.tweet_id;
                     if (cursor)
                         variables.cursor = cursor;
-                    url.searchParams.set('variables', JSON.stringify(variables));
-                    if (config.features)
-                        url.searchParams.set('features', JSON.stringify(config.features));
-                    const body = await json(url.href, { credentials: 'include', headers }, 'フォルダ一覧取得', value => Array.isArray(value?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items));
+                    const { url, init } = folderListRequest(config, variables);
+                    const body = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url) }, 'フォルダ一覧取得', value => Array.isArray(value?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items));
                     check();
                     checkViewer(body);
                     const slice = body.data?.viewer?.user_results?.result?.bookmark_collections_slice;
@@ -367,9 +435,10 @@
             if (!listConfig)
                 throw new Error('フォルダ登録を確認するための情報を取得できません。');
             check();
-            const mutationHeaders = new Headers(headers);
-            mutationHeaders.set('content-type', 'application/json');
-            const body = await json(config.url, { method: 'POST', credentials: 'include', headers: mutationHeaders, body: JSON.stringify({ variables: { bookmark_collection_id: folderId, tweet_id: postId }, ...(config.features ? { features: config.features } : {}), queryId: new URL(config.url).pathname.split('/')[4] }) }, 'フォルダ登録', value => value?.data?.bookmark_collection_tweet_put === 'Done');
+            const endpoint = new URL(config.url);
+            const mutationHeaders = requestHeaders(endpoint);
+            const queryId = config.queryId ?? (endpoint.origin === location.origin ? routeId(endpoint) : undefined);
+            const body = await json(config.url, { method: 'POST', credentials: 'include', headers: mutationHeaders, body: JSON.stringify({ variables: { bookmark_collection_id: folderId, tweet_id: postId }, features: config.features, queryId }) }, 'フォルダ登録', value => value?.data?.bookmark_collection_tweet_put === 'Done');
             check();
             if (body.data?.bookmark_collection_tweet_put !== 'Done')
                 throw new Error('指定フォルダへの登録を確認できません。Xで状態を確認して再試行してください。');
@@ -380,11 +449,8 @@
                 const seen = new Set();
                 for (let page = 0; page < 100; page++) {
                     check();
-                    const url = new URL(listConfig.url);
-                    url.searchParams.set('variables', JSON.stringify({ tweet_id: postId, ...(cursor ? { cursor } : {}) }));
-                    if (listConfig.features)
-                        url.searchParams.set('features', JSON.stringify(listConfig.features));
-                    const verified = await json(url.href, { credentials: 'include', headers, cache: 'no-store' }, 'フォルダ登録確認', value => Array.isArray(value?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items));
+                    const { url, init } = folderListRequest(listConfig, { tweet_id: postId, ...(cursor ? { cursor } : {}) });
+                    const verified = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ登録確認', value => Array.isArray(value?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items));
                     check();
                     checkViewer(verified);
                     const slice = verified.data?.viewer?.user_results?.result?.bookmark_collections_slice;
@@ -412,7 +478,7 @@
             busy = false;
         }
     };
-    host.__xOriginalBookmarkFolders.version = 9;
+    host.__xOriginalBookmarkFolders.version = 11;
     host.__xOriginalBookmarkOnDetail = async (id, csrf) => {
         const initial = session();
         const isTarget = () => location.pathname.match(/\/status\/(\d+)\/?$/)?.[1] === id;
@@ -421,12 +487,9 @@
                 throw new Error('投稿・アカウントが変わりました。再度お試しください。');
         };
         const action = (saved) => {
-            const testId = saved ? 'removeBookmark' : 'bookmark';
-            const labels = saved ? ['ブックマークから削除', 'Remove Bookmark', 'Remove from Bookmarks'] : ['ブックマーク', 'ブックマークに追加', 'Bookmark', 'Add to Bookmarks'];
-            const root = document.querySelector('[data-testid="primaryColumn"]') ?? document.querySelector('main');
-            const article = Array.from(root?.querySelectorAll('article') ?? []).find(candidate => Array.from(candidate.querySelectorAll('a[href]')).some(link => link.closest('article') === candidate && link.querySelector('time') && new URL(link.href, location.href).pathname.match(/\/status\/(\d+)\/?$/)?.[1] === id));
-            return Array.from(article?.querySelectorAll(`[data-testid="${testId}"], button[aria-label], [role="button"][aria-label]`) ?? [])
-                .find(node => node.closest('article') === article && (node.getAttribute('data-testid') === testId || labels.includes(node.getAttribute('aria-label') ?? '')));
+            const dom = globalThis.__xPostDom;
+            const article = dom?.postContainers(dom.timelineRoot(document)).find(candidate => dom.postId(candidate) === id);
+            return article ? dom.control(article, saved ? 'removeBookmark' : 'bookmark') : undefined;
         };
         const delay = () => new Promise(resolve => setTimeout(resolve, 100));
         try {

@@ -3,6 +3,7 @@ import { errorText, isXPage } from './media.js';
 import { ReadPosts } from './read-posts.js';
 import { BookmarkFolders } from './bookmark-folders.js';
 import { MediaSearch } from './media-search.js';
+import { captureXSourceBatch } from './x-source-batch.js';
 const saves = new SaveJobs();
 const mediaSearch = new MediaSearch();
 const localSaves = new PostSaveQueue();
@@ -75,12 +76,17 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     void operation.then(result => sendResponse({ ok: true, ...result }), error => sendResponse({ ok: false, error: errorText(error) }));
     return true;
   }
-  const types = ['SAVE_ALL_VISIBLE_IMAGES', 'SAVE_ACCOUNT_MEDIA', 'SAVE_CURRENT_TWEET_IMAGES', 'CLEAR_SAVED_HISTORY', 'GET_SAVE_STATUS', 'PAUSE_SAVE', 'RESUME_SAVE'];
+  const types = ['SAVE_ALL_VISIBLE_IMAGES', 'SAVE_ACCOUNT_MEDIA', 'SAVE_CURRENT_TWEET_IMAGES', 'CLEAR_SAVED_HISTORY', 'GET_SAVE_STATUS', 'PAUSE_SAVE', 'RESUME_SAVE', 'CAPTURE_X_SOURCE_BATCH'];
   if (!types.includes(message?.type)) return false;
   if (!trustedPanel) {
     sendResponse({ ok: false, error: 'この画面からの要求は受け付けられません。' }); return false;
   }
   const operation = (async () => {
+    if (message.type === 'CAPTURE_X_SOURCE_BATCH') {
+      const save = await saves.status();
+      if (save.job?.status === 'running' || save.busy || mediaSearch.searching()) throw new Error('保存・検索の完了を待ってから取得してください。');
+      return captureXSourceBatch();
+    }
     if (message.type === 'GET_SAVE_STATUS') return { ...await saves.status(), localQueue: await localSaves.summary() };
     if (message.type === 'CLEAR_SAVED_HISTORY' && (await localSaves.summary()).pending) throw new Error('ローカル保存の予約が完了してから履歴を消去してください。');
     if (['SAVE_ALL_VISIBLE_IMAGES', 'SAVE_ACCOUNT_MEDIA', 'RESUME_SAVE'].includes(message.type) && mediaSearch.searching()) throw new Error('ブックマーク検索中です。検索の完了または中止を待ってから保存してください。');

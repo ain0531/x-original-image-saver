@@ -1,6 +1,7 @@
 import { parseAccountMediaPage, AccountMediaResponseError } from './bookmarks.js';
 import { directBookmarks, clientBookmarkConfig, featureValues } from './direct-bookmarks.js';
 import { isXPage } from './media.js';
+import { clientAssets, clientScripts, graphqlOperation, isClientAsset, isLoginUrl, observeGraphqlRequests } from './x-client.js';
 const ACCOUNT_DIRECT_KEY = 'accountMediaDirect:';
 const ACCOUNT_BOOTSTRAP_KEY = 'accountMediaBootstrapTab';
 const ACCOUNT_READY_KEY = 'accountMediaBootstrapReady:';
@@ -26,15 +27,9 @@ function accountScope(target, loginScope, userId) {
     return JSON.stringify([target.url, 'UserMedia', JSON.parse(loginScope)[2], userId, target.mediaType]);
 }
 function accountOperation(raw) {
-    try {
-        const url = new URL(raw);
-        if (url.origin !== ACCOUNT_ORIGIN)
-            return;
-        return url.pathname.match(/^\/i\/api\/graphql\/[A-Za-z0-9_-]+\/(UserMedia|UserByScreenName)$/)?.[1];
-    }
-    catch {
-        return;
-    }
+    const operation = graphqlOperation(raw);
+    if (operation === 'UserMedia' || operation === 'UserByScreenName')
+        return operation;
 }
 export function assertAccountMediaScope(url, scope) {
     try {
@@ -50,31 +45,35 @@ export class DirectAccountMedia {
         this.captures = Promise.resolve();
         this.initialPages = new Map();
         this.recovery = this.cleanup().catch(() => { });
-        chrome.webRequest.onBeforeSendHeaders.addListener(details => {
-            if (['GET', 'POST'].includes(details.method) && details.tabId >= 0 && accountOperation(details.url))
-                this.captures = this.captures.then(() => this.capture(details)).catch(() => { });
-        }, { urls: [`${ACCOUNT_ORIGIN}/i/api/graphql/*`] }, ['requestHeaders']);
+        observeGraphqlRequests(url => !!accountOperation(url), (details, payload) => {
+            if (!accountOperation(details.url))
+                return;
+            this.captures = this.captures.then(() => this.capture(details, payload)).catch(() => { });
+        });
     }
     key(storeId, photoOnly) { return ACCOUNT_DIRECT_KEY + storeId + ':' + (photoOnly ? 'photo' : 'all'); }
-    async capture(details) {
+    async capture(details, payload) {
         const tab = await chrome.tabs.get(details.tabId);
         const target = accountMediaTarget(tab.url ?? '');
         const identity = await directBookmarks.login(details.tabId);
         const headers = new Map((details.requestHeaders ?? []).map(header => [header.name.toLowerCase(), header.value ?? '']));
         const authorization = headers.get('authorization');
-        if (!authorization?.startsWith('Bearer ') || (headers.has('x-csrf-token') && headers.get('x-csrf-token') !== identity.csrf))
+        if (!authorization?.startsWith('Bearer ') || headers.has('x-guest-token') || headers.has('x-act-as-user-id') ||
+            (headers.has('x-csrf-token') ? headers.get('x-csrf-token') !== (await directBookmarks.routeIdentity(identity, details.url)).csrf : new URL(details.url).origin !== ACCOUNT_ORIGIN))
             return;
         const url = new URL(details.url);
-        const variables = JSON.parse(url.searchParams.get('variables') ?? 'null');
+        const variables = (payload?.variables ?? JSON.parse(url.searchParams.get('variables') ?? 'null'));
         const operation = accountOperation(details.url);
         const validVariables = variables && typeof variables === 'object' && !Array.isArray(variables) && (operation === 'UserMedia' ? typeof variables.userId === 'string' && /^\d+$/.test(variables.userId) : String(variables.screen_name).toLowerCase() === target.handle);
         // Keep features, fieldToggles and other query fields exactly as X sent them.
         const key = this.key(identity.storeId, target.photoOnly);
         const old = (await chrome.storage.session.get(key))[key];
         const template = { ...(old?.loginScope === identity.scope ? old : {}), loginScope: identity.scope, authorization, at: Date.now() };
-        if (validVariables && details.method === 'GET') {
+        if (validVariables && variables && (details.method === 'GET' || payload)) {
+            const flags = (value) => value && typeof value === 'object' && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).filter(([, entry]) => typeof entry === 'boolean')) : undefined;
+            const queryId = typeof payload?.queryId === 'string' && payload.queryId === /\/([\w-]+)\/\w+$/.exec(url.pathname)?.[1] ? payload.queryId : undefined;
             template.lastTabId = details.tabId;
-            template[operation === 'UserMedia' ? 'media' : 'lookup'] = { url: url.toString(), variables };
+            template[operation === 'UserMedia' ? 'media' : 'lookup'] = { url: url.toString(), variables, ...(payload ? { method: 'POST', features: flags(payload.features), fieldToggles: flags(payload.fieldToggles), queryId } : {}) };
         }
         await chrome.storage.session.set({ [key]: template });
     }
@@ -108,15 +107,7 @@ export class DirectAccountMedia {
         if (accountMediaTarget(live.url ?? '').handle !== target.handle)
             throw new Error('取得設定の確認中に対象アカウントが変わりました。');
         const features = Object.fromEntries(Object.entries(result.features ?? {}).filter(([name, value]) => /^[A-Za-z0-9_]+$/.test(name) && typeof value === 'boolean'));
-        const assets = (Array.isArray(result.assets) ? result.assets : []).filter((raw) => {
-            try {
-                const url = new URL(String(raw));
-                return url.origin === 'https://abs.twimg.com' && /^\/responsive-web\/[A-Za-z0-9_./-]+\.js$/.test(url.pathname) && !url.search;
-            }
-            catch {
-                return false;
-            }
-        }).slice(0, 64);
+        const assets = (Array.isArray(result.assets) ? result.assets : []).filter((raw) => typeof raw === 'string' && isClientAsset(raw)).slice(0, 64);
         return { pageUrl: result.pageUrl, features, assets };
     }
     async template(storeId, loginScope, target, requireLookup = true, client) {
@@ -129,7 +120,7 @@ export class DirectAccountMedia {
         if (identity.scope !== loginScope)
             throw new Error('Xのログイン・アカウントが変わりました。');
         const response = await this.request(target.url, { credentials: 'include' });
-        if (/\/login|\/i\/flow\/login/.test(response.url))
+        if (isLoginUrl(response.url))
             throw new Error('Xにログインしてから再試行してください。');
         const html = await response.text();
         const shared = await directBookmarks.clientSession(storeId, loginScope);
@@ -145,15 +136,13 @@ export class DirectAccountMedia {
                 }
                 catch { /* Only proven boolean feature values are reused. */ }
             }
-        const assets = [...new Set([...client?.assets ?? [], ...Array.from(html.matchAll(/https:\/\/abs\.twimg\.com\/responsive-web\/[A-Za-z0-9_./-]+\.js/g), match => match[0])])];
+        const assets = [...new Set([...client?.assets ?? [], ...clientAssets(html)])];
         assets.sort((a, b) => Number(!a.includes('/main.')) - Number(!b.includes('/main.')));
         const result = { ...(stored?.loginScope === loginScope ? stored : {}), loginScope, authorization: (stored?.loginScope === loginScope ? stored.authorization : '') || shared.authorization || '', at: Date.now() };
         let configurationError;
-        const discoveryDeadline = Date.now() + 15000;
         let scanned = 0;
         const pendingScripts = [];
-        for (let offset = 0; offset < Math.min(assets.length, 64) && Date.now() < discoveryDeadline; offset += 4) {
-            const scripts = await Promise.allSettled(assets.slice(offset, offset + 4).map(async (asset) => (await this.request(asset, { credentials: 'omit', redirect: 'error' }, Math.max(1, discoveryDeadline - Date.now()))).text()));
+        for await (const scripts of clientScripts(assets, assets.some(url => url.includes('/x-web/')) ? 40 : 64)) {
             const scannedBefore = pendingScripts.length;
             let learned = false;
             for (const script of scripts) {
@@ -221,12 +210,14 @@ export class DirectAccountMedia {
         if (accountOperation(route.url) !== operation)
             throw new Error('メディア以外の取得先は使用できません。');
         const url = new URL(route.url);
+        const endpointIdentity = await directBookmarks.routeIdentity(identity, url.href);
         const post = route.method === 'POST';
         if (!post)
             url.searchParams.set('variables', JSON.stringify(variables));
-        const response = await this.request(url.toString(), { method: post ? 'POST' : 'GET', ...(post ? { body: JSON.stringify({ variables, features: route.features ?? {}, fieldToggles: route.fieldToggles ?? {} }) } : {}), credentials: 'include', redirect: 'error', headers: { authorization: template.authorization, 'x-csrf-token': identity.csrf, 'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-active-user': 'yes', ...(post ? { 'content-type': 'application/json' } : {}) } });
+        const response = await this.request(url.toString(), { method: post ? 'POST' : 'GET', ...(post ? { body: JSON.stringify({ variables, features: route.features, fieldToggles: route.fieldToggles, queryId: route.queryId }) } : {}), credentials: 'include', redirect: 'error', headers: { authorization: template.authorization, 'x-csrf-token': endpointIdentity.csrf, 'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-active-user': 'yes', ...(post ? { 'content-type': 'application/json' } : {}) } });
         const body = await response.json();
         await directBookmarks.check(storeId, loginScope);
+        await directBookmarks.routeIdentity(identity, url.href);
         if (body?.errors?.length)
             throw new Error('Xがアカウントの投稿データ取得エラーを返しました。');
         return body;
@@ -307,7 +298,7 @@ export class DirectAccountMedia {
             while (Date.now() < deadline) {
                 await directBookmarks.check(storeId, loginScope);
                 const live = await chrome.tabs.get(tab.id);
-                if (/\/login|\/i\/flow\/login/.test(live.url ?? ''))
+                if (isLoginUrl(live.url ?? ''))
                     throw new Error('Xにログインしてから再試行してください。');
                 if (live.status === 'complete' && accountMediaTarget(live.url ?? '').url !== target.url)
                     throw new Error('取得用タブが別のアカウント・ページへ移動しました。');
@@ -428,7 +419,8 @@ export class DirectAccountMedia {
             target.mediaType = mediaType;
         const loginScope = JSON.stringify([ACCOUNT_ORIGIN + '/i/bookmarks', 'Bookmarks', login]);
         const template = supplied ?? await this.template(storeId, loginScope, target, false);
-        const variables = { ...template.media.variables, userId, count: 20, includePromotedContent: false };
+        const defaults = new URL(template.media.url).origin === ACCOUNT_ORIGIN && template.media.method !== 'POST' ? { count: 20, includePromotedContent: false } : {};
+        const variables = { ...template.media.variables, ...defaults, userId };
         if (cursor)
             variables.cursor = cursor;
         else

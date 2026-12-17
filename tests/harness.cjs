@@ -16,11 +16,11 @@ function harness(initial = {}) {
   let networkAvailable = false;
   const pages = []; const cached = [];
   const downloadListeners = [];
-  const session = {}; const directRequests = []; let auth = 'logged-in-account'; let csrf = 'csrf-test'; const requestObservers = [];
+  const session = {}; const directRequests = []; let auth = 'logged-in-account'; let csrf = 'csrf-test'; const requestObservers = [], requestBodyObservers = [];
   const chrome = {
     extension: { inIncognitoContext: false },
     cookies: { getAllCookieStores: async () => [{ id: '0', tabIds: [1] }], getAll: async () => auth ? [{ name: 'auth_token', value: auth }, { name: 'ct0', value: csrf }] : [] },
-    webRequest: { onBeforeSendHeaders: { addListener: callback => { requestObservers.push(callback); } } },
+    webRequest: { onBeforeRequest: { addListener: callback => { requestBodyObservers.push(callback); } }, onBeforeSendHeaders: { addListener: callback => { requestObservers.push(callback); } } },
     runtime: { id: 'test', getURL: p => 'chrome-extension://test/' + p, onMessage: { addListener: l => listener = l } },
     sidePanel: { setPanelBehavior: async () => {} },
     alarms: { create: async () => {}, onAlarm: { addListener() {} } },
@@ -41,6 +41,7 @@ function harness(initial = {}) {
       get: async keys => keys == null ? structuredClone(store) : Object.fromEntries((Array.isArray(keys) ? keys : [keys]).filter(k => k in store).map(k => [k, structuredClone(store[k])])),
       set: async values => Object.assign(store, structuredClone(values)),
       remove: async keys => { for (const k of Array.isArray(keys) ? keys : [keys]) delete store[k]; },
+      getKeys: async () => Object.keys(store),
     } },
     downloads: {
       download: async options => { calls.push(options); const id = nextId++; states.set(id, { id, state: 'complete', exists: true, mime: options.url.startsWith('https://video.twimg.com/') ? 'video/mp4' : 'image/jpeg', url: options.url, finalUrl: options.url, startTime: new Date().toISOString() }); return id; },
@@ -56,13 +57,25 @@ function harness(initial = {}) {
     const ids = snap.urls.map(raw => new URL(raw).pathname.match(/\/media\/([^?.]+)/)[1]);
     return { ok: true, json: async () => pages.length ? pages.shift() : page(ids) };
   };
-  const context = vm.createContext({ chrome, fetch, crypto: require('node:crypto').webcrypto, TextEncoder, AbortController, URL, console, setTimeout, clearTimeout, setInterval, clearInterval });
-  for (const name of ['media', 'preferences', 'history', 'bookmarks', 'sources', 'direct-bookmarks', 'direct-account-media', 'jobs', 'media-search', 'read-posts', 'bookmark-folders', 'background']) {
+  const pageWaits = [];
+  const timer = (callback, ms, ...args) => {
+    if (ms === 1000) pageWaits.push(ms);
+    return setTimeout(callback, ms === 1000 ? 0 : ms, ...args);
+  };
+  const locks = new Map();
+  const navigator = { locks: { request: (key, fn) => {
+    const result = (locks.get(key) ?? Promise.resolve()).then(fn);
+    locks.set(key, result.catch(() => {}));
+    return result;
+  } } };
+  const context = vm.createContext({ chrome, navigator, fetch, crypto: require('node:crypto').webcrypto, TextEncoder, TextDecoder, AbortController, URL, console, structuredClone, performance, setTimeout: timer, clearTimeout, setInterval, clearInterval });
+  vm.runInContext(fs.readFileSync('dist/post-dom.js', 'utf8'), context);
+  for (const name of ['media', 'x-source', 'x-source-batch', 'preferences', 'history', 'bookmarks', 'sources', 'x-client', 'direct-bookmarks', 'direct-account-media', 'issue-evidence', 'jobs', 'media-search', 'read-posts', 'bookmark-folders', 'background']) {
     const source = fs.readFileSync('dist/' + name + '.js', 'utf8').replace(/^import .*;\s*$/mg, '').replace(/\bexport (?=(?:async|class|function|const))/g, '').replace(/export\s*\{\s*\};?/g, '');
     vm.runInContext(source, context, { filename: name });
   }
   const request = (message, sender = { id: 'test', url: 'chrome-extension://test/sidepanel.html' }) => new Promise(resolve => listener(message, sender, resolve));
-  return { context, chrome, calls, states, injections, snap, backgroundSnap, createdTabs, removedTabs, pages, cached, scope, directRequests, session, observe: details => requestObservers.forEach(observer => observer(details)), downloadChanged: id => downloadListeners.forEach(listener => listener({ id })), set auth(value) { auth = value; }, set csrf(value) { csrf = value; }, request, get store() { return store; }, set available(value) { networkAvailable = value; }, set backgroundAvailable(value) { backgroundAvailable = value; }, async done() {
+  return { context, chrome, calls, states, injections, snap, backgroundSnap, createdTabs, removedTabs, pages, cached, scope, directRequests, session, pageWaits, observeBody: details => requestBodyObservers.forEach(observer => observer(details)), observe: details => requestObservers.forEach(observer => observer(details)), downloadChanged: id => downloadListeners.forEach(listener => listener({ id })), set auth(value) { auth = value; }, set csrf(value) { csrf = value; }, request, get store() { return store; }, set available(value) { networkAvailable = value; }, set backgroundAvailable(value) { backgroundAvailable = value; }, async done() {
     for (let n = 0; n < 200; n++) { await flush(); const status = await request({ type: 'GET_SAVE_STATUS' }); if (status.job?.status !== 'running' && !status.busy) return status; await new Promise(r => setTimeout(r, 5)); }
     throw new Error('Job did not finish');
   } };

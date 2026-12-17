@@ -1,4 +1,5 @@
 import { directBookmarks } from './direct-bookmarks.js';
+import { graphqlOperation, graphqlUrls, isLoginUrl } from './x-client.js';
 export const BOOKMARK_FOLDER_KEY = 'specialSaveBookmarkFolders';
 export class BookmarkFolders {
     constructor() {
@@ -10,7 +11,8 @@ export class BookmarkFolders {
         // Observe the actual Web client's headers even when its fetch reference was
         // bound before our MAIN-world observer installed. Never replay transaction IDs.
         chrome.webRequest.onBeforeSendHeaders.addListener(details => {
-            if (details.tabId < 0 || !/^https:\/\/x\.com\/i\/api\/graphql\/[A-Za-z0-9_-]+\/[A-Za-z0-9_]+(?:\?|$)/.test(details.url) || /\/(?:BookmarkFoldersSlice|bookmarkTweetToFolder)(?:\?|$)/.test(details.url))
+            const operation = graphqlOperation(details.url);
+            if (details.tabId < 0 || !operation || ['BookmarkFoldersSlice', 'bookmarkTweetToFolder'].includes(operation))
                 return;
             this.captures = this.captures.then(async () => {
                 const identity = await directBookmarks.login(details.tabId);
@@ -24,7 +26,7 @@ export class BookmarkFolders {
                 }
                 this.authentication.set(identity.scope, { at: Date.now(), headers });
             }).catch(() => { });
-        }, { urls: ['https://x.com/i/api/graphql/*'] }, ['requestHeaders']);
+        }, { urls: graphqlUrls }, ['requestHeaders']);
     }
     async nativeHeaders(identity) {
         const current = async () => {
@@ -89,17 +91,18 @@ export class BookmarkFolders {
         const account = await this.settingsAccount(tabId, identity);
         const expectedUserId = /^x-bookmark-account:[^:]+:(\d+)$/.exec(account)?.[1] ?? '';
         const nativeHeaders = await this.nativeHeaders(identity);
+        const apiCsrf = await directBookmarks.routeIdentity(identity, 'https://api.x.com/').then(value => value.csrf, () => '');
         // Install lazily too: pages that were already open when the extension updated
         // need no manual visit to X's folder picker. The reader is versioned/idempotent.
-        await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['dist/bookmark-folder-reader.js'] });
+        await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['dist/post-dom.js', 'dist/bookmark-folder-reader.js'] });
         const results = await chrome.scripting.executeScript({
             target: { tabId }, world: 'MAIN',
-            func: async (operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders) => {
+            func: async (operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf) => {
                 const reader = window.__xOriginalBookmarkFolders;
                 if (!reader)
                     throw new Error('Xのフォルダ取得処理を開始できませんでした。再試行してください。');
-                return reader(operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders);
-            }, args: [operation, identity.csrf, folderId ?? '', postId ?? '', templates, expectedUserId, nativeHeaders],
+                return reader(operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf);
+            }, args: [operation, identity.csrf, folderId ?? '', postId ?? '', templates, expectedUserId, nativeHeaders, apiCsrf],
         });
         const current = await directBookmarks.login(tabId);
         if (current.scope !== identity.scope)
@@ -124,6 +127,8 @@ export class BookmarkFolders {
             try {
                 for (let attempt = 0; attempt < 60; attempt++) {
                     const tab = await chrome.tabs.get(detail.id);
+                    if (isLoginUrl(tab.url ?? ''))
+                        throw new Error('Xにログインしてから再試行してください。');
                     const url = tab.url && new URL(tab.url);
                     if (url && url.origin === 'https://x.com' && url.pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
                         const current = await directBookmarks.login(detail.id);

@@ -10,16 +10,53 @@ function readerHarness() {
     open() {} setRequestHeader() {} send() {} addEventListener(type, callback) { if (type === 'load') this.load = callback; }
   }
   const articles = [];
-  const root = { querySelector: () => selected ? { textContent: selected } : null, querySelectorAll: () => articles };
+  const root = { querySelector: () => selected ? (typeof selected === 'string' ? { textContent: selected } : selected) : null, querySelectorAll: () => articles };
   const document = { querySelector: selector => selector.includes('AccountSwitcher') ? (account ? { textContent: account } : null) : root };
   const window = { fetch: async (input, init) => {
     requests.push({ url: String(input), init }); return { ok: true, status: 200, json: async () => responseBody, clone: () => ({ json: async () => responseBody }) };
   } };
   const context = vm.createContext({ window, document, location: { href: 'https://x.com/i/history', origin: 'https://x.com' }, performance: { timeOrigin: 7 }, XMLHttpRequest: XHR, URL, Headers, Request, AbortController, setTimeout, clearTimeout, console });
+  vm.runInContext(fs.readFileSync('dist/post-dom.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync('dist/bookmark-reader.js', 'utf8'), context);
   return { window, requests, context, articles, set body(value) { responseBody = value; }, set selected(value) { selected = value; }, set account(value) { account = value; } };
 }
 const nativeUrl = 'https://x.com/i/api/graphql/NATIVE_ID/Bookmarks?variables=' + encodeURIComponent(JSON.stringify({ count: 20, cursor: 'old', includePromotedContent: false })) + '&features=%7B%22native%22%3Atrue%7D';
+
+test('the visible bookmark tab label excludes its invisible sizing copy', async () => {
+  const h = readerHarness();
+  h.selected = { textContent: 'ブックマークブックマーク', innerText: 'ブックマーク' };
+  assert.equal(JSON.parse((await h.window.__xImageBookmarkReader('bootstrap')).scope)[1], 'ブックマーク');
+});
+
+for (const transport of ['GET', 'POST', 'Request', 'XHR']) test(`api.x.com Bookmarks can initialize and fetch the next cursor via ${transport}`, async () => {
+  const h = readerHarness();
+  const route = new URL('https://api.x.com/graphql/NATIVE_ID/Bookmarks');
+  const payload = { variables: { count: 30 }, features: { captured: true }, queryId: 'NATIVE_ID' };
+  if (transport === 'GET') {
+    route.searchParams.set('variables', JSON.stringify(payload.variables));
+    route.searchParams.set('features', JSON.stringify(payload.features));
+    await h.window.fetch(route.href, { headers: { authorization: 'native-test' } });
+  } else if (transport === 'XHR') {
+    const xhr = new h.context.XMLHttpRequest();
+    xhr.open('POST', route.href);
+    xhr.setRequestHeader('authorization', 'native-test');
+    xhr.send(JSON.stringify(payload));
+    xhr.status = 200; xhr.responseType = 'json'; xhr.response = { data: {} }; xhr.load();
+  } else {
+    const init = { method: 'POST', body: JSON.stringify(payload), headers: { authorization: 'native-test' } };
+    if (transport === 'Request') await h.window.fetch(new Request(route, init));
+    else await h.window.fetch(route.href, init);
+  }
+  const bootstrap = await h.window.__xImageBookmarkReader('bootstrap');
+  assert.equal(bootstrap.available, true);
+  assert.ok(!JSON.stringify(bootstrap).includes('native-test'));
+  assert.equal((await h.window.__xImageBookmarkReader('page', 'next', bootstrap.scope)).available, true);
+  const request = h.requests.at(-1);
+  assert.equal(new URL(request.url).origin, 'https://api.x.com');
+  assert.equal(request.init.headers.get('authorization'), 'native-test');
+  if (transport === 'GET') assert.deepEqual(JSON.parse(new URL(request.url).searchParams.get('variables')), { count: 30, cursor: 'next' });
+  else assert.deepEqual(JSON.parse(request.init.body), { ...payload, variables: { count: 30, cursor: 'next' } });
+});
 
 test('account config exposes only loaded public assets and explicit effective boolean flags', async () => {
   const h = readerHarness(); h.context.location.href = 'https://x.com/alice';
@@ -89,7 +126,7 @@ test('native XHR first-page response can initialize bookmarks without another re
 test('MAIN capture reuses native request credentials and cursor without exposing them', async () => {
   const h = readerHarness();
   assert.equal((await h.window.__xImageBookmarkReader('probe')).available, false);
-  await h.window.fetch(nativeUrl, { headers: { authorization: 'private-token', 'x-csrf-token': 'private-csrf' } });
+  await h.window.fetch(nativeUrl, { credentials: 'include', headers: { authorization: 'private-token', 'x-csrf-token': 'private-csrf' } });
   h.selected = 'ブックマーク'; h.account = 'user';
   const probe = await h.window.__xImageBookmarkReader('probe');
   assert.equal(probe.available, true);
@@ -104,6 +141,44 @@ test('MAIN capture reuses native request credentials and cursor without exposing
   assert.equal(request.init.credentials, 'include');
   assert.equal(request.init.headers.get('authorization'), 'private-token');
   assert.ok(!JSON.stringify(result).includes('private-'));
+});
+test('Request overrides use Fetch header replacement and preserve its effective credentials mode', async () => {
+  for (const init of [{}, { headers: { authorization: 'override', 'x-client': 'current' } }, { headers: {}, credentials: 'omit' }]) {
+    const h = readerHarness();
+    const native = new Request(nativeUrl, { headers: { authorization: 'original', 'x-csrf-token': 'original-csrf' }, credentials: 'include' });
+    const effective = new Request(native.clone(), init);
+    await h.window.fetch(native, init);
+    const probe = await h.window.__xImageBookmarkReader('probe');
+    assert.equal(probe.available, true);
+    await h.window.__xImageBookmarkReader('page', 'next', probe.scope);
+    const replay = h.requests.at(-1).init;
+    assert.deepEqual([...replay.headers], [...effective.headers]);
+    assert.equal(replay.credentials, effective.credentials);
+  }
+});
+
+test('bookmark account scope survives CSRF refresh and clears on twid change or disappearance', async () => {
+  const h = readerHarness(), read = h.window.__xImageBookmarkReader;
+  h.context.document.cookie = 'twid=%22u%3D42%22; ct0=old';
+  await h.window.fetch(nativeUrl, { headers: { 'x-csrf-token': 'old' } });
+  const first = await read('probe');
+  assert.equal(first.available, true);
+  assert.equal(JSON.parse(first.scope)[2], 'twid:42');
+  h.context.document.cookie = 'twid=u%3D42; ct0=new';
+  h.account = 'display label loaded';
+  assert.equal((await read('probe')).scope, first.scope);
+  assert.equal((await read('page', 'next', first.scope)).available, true);
+  assert.equal(h.requests.at(-1).init.headers.get('x-csrf-token'), 'new');
+  h.context.document.cookie = 'twid=u%3D43; ct0=new';
+  assert.equal((await read('probe')).available, false);
+  await h.window.fetch(nativeUrl);
+  h.context.document.cookie = 'ct0=new';
+  assert.equal((await read('probe')).available, false);
+  await h.window.fetch(nativeUrl);
+  h.context.document.cookie = 'ct0=third';
+  assert.equal((await read('probe')).available, true);
+  h.account = 'other';
+  assert.equal((await read('probe')).available, false);
 });
 test('page account or selected-tab changes invalidate bookmark request', async () => {
   const h = readerHarness(); h.selected = 'ブックマーク'; h.account = 'user';
@@ -138,7 +213,7 @@ test('native responses keep every photo even when only one is rendered', async (
 test('native responses retain complete video variant metadata without treating the poster as a photo', async () => {
   const h = readerHarness(); h.selected = 'ブックマーク'; h.account = 'user';
   const video = { type: 'video', id_str: '123', media_key: '13_123', media_url_https: 'https://pbs.twimg.com/media/POSTER.jpg', video_info: { variants: [{ bitrate: 2176000, content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/123/pu/vid/1280x720/test.mp4' }] } };
-  h.body = { data: { result: { rest_id: '101', legacy: { full_text: 'post', extended_entities: { media: [video] } } } } };
+  h.body = { data: { result: { rest_id: '101', legacy: {}, media_entities2: [video] } } };
   await h.window.fetch(nativeUrl.replace('/Bookmarks?', '/TweetDetail?'));
   const scope = JSON.stringify(['https://x.com/i/history', 'ブックマーク', 'user']);
   const result = await h.window.__xImageBookmarkReader('posts', undefined, scope, ['101']);

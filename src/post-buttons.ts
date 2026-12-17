@@ -3,6 +3,7 @@
   const instance = globalThis as any;
   if (instance.__xOriginalPostButtons) return;
   instance.__xOriginalPostButtons = true;
+  const { timelineRoot, postContainers, postId, actionBar, control, owns } = __xPostDom;
   const marker = 'data-x-original-save';
   const wrapMarker = 'data-x-original-save-wrap';
   let stopped = false;
@@ -25,7 +26,8 @@
     schedule();
   });
   const observer = new MutationObserver(records => {
-    if (records.some(record => record.type === 'childList' || record.attributeName === 'data-testid'
+    if (records.some(record => record.type === 'childList' || ['data-testid', 'aria-label', 'href'].includes(record.attributeName ?? '')
+      || (record.attributeName === 'aria-pressed' && (record.target as Element).closest?.(`[${marker}]`) == null)
       || (record.target instanceof Element && record.target.matches(`:has(> [${marker}])`)))) schedule();
   });
   const timer = setInterval(() => { if (!enabled()) cleanup(); }, 1000);
@@ -45,34 +47,23 @@
     if (stopped || scheduled !== undefined) return;
     scheduled = setTimeout(() => { scheduled = undefined; scan(); }, 80);
   }
-  function postId(article: Element): string | undefined {
-    const link = Array.from(article.querySelectorAll('a[href]')).find(link => link.querySelector('time') && link.closest('article') === article);
-    if (!link) return;
-    try { return new URL((link as HTMLAnchorElement).href, location.href).pathname.match(/\/status\/(\d+)/)?.[1]; }
-    catch { return; }
-  }
-  function control(article: Element, testId: string): HTMLElement | undefined {
-    return Array.from(article.querySelectorAll<HTMLElement>(`[data-testid="${testId}"]`)).find(node => node.closest('article') === article);
-  }
   function currentArticle(id: string, previous?: Element): Element | undefined {
     if (previous?.isConnected && postId(previous) === id) return previous;
-    const root = document.querySelector('[data-testid="primaryColumn"]') ?? document.querySelector('main');
-    return Array.from(root?.querySelectorAll('article') ?? []).find(article => article.isConnected && postId(article) === id);
+    return postContainers(timelineRoot(document)).find(article => article.isConnected && postId(article) === id);
   }
-  const accountLabel = () => document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]')?.textContent ?? '';
+  const accountKey = () => __xPostDom.accountKey(document);
   function showSpecialStatus(id: string, text: string): void {
     specialStatus.set(id, text);
     const article = currentArticle(id);
-    const row = article && Array.from(article.querySelectorAll(`[${marker}]`)).find(node => node.closest('article') === article);
+    const row = article && Array.from(article.querySelectorAll(`[${marker}]`)).find(node => owns(article, node));
     const status = row?.querySelector('[role="status"]');
     if (status) status.textContent = text;
     schedule();
   }
-  function refresh(button: HTMLButtonElement, article: Element): void {
-    const id = postId(article) ?? '';
+  function refresh(button: HTMLButtonElement, article: Element, id = postId(article) ?? '', account = accountKey()): void {
     if (control(article, 'bookmark')) confirmedBookmarks.delete(article);
     const cached = confirmedBookmarks.get(article);
-    const confirmed = cached?.id === id && cached.account === accountLabel();
+    const confirmed = cached?.id === id && cached.account === account;
     const active = !!control(article, 'unlike') && (!!control(article, 'removeBookmark') || confirmed) && !folderConfigured;
     const pressed = String(active);
     if (button.getAttribute('aria-pressed') !== pressed) button.setAttribute('aria-pressed', pressed);
@@ -88,12 +79,12 @@
   }
   async function activateControl(article: Element, id: string, off: string, on: string, label: string, account: string): Promise<void> {
     const live = currentArticle(id, article);
-    if (!enabled() || !live || accountLabel() !== account) throw new Error('投稿・アカウントが変わりました。再度お試しください。');
+    if (!enabled() || !live || accountKey() !== account) throw new Error('投稿・アカウントが変わりました。再度お試しください。');
     if (control(live, on)) return;
     const target = control(live, off);
     if (!target && off === 'bookmark') {
       const response = await chrome.runtime.sendMessage({ type: 'SPECIAL_SAVE_BOOKMARK', postId: id });
-      if (accountLabel() !== account) throw new Error('アカウントが変わりました。Xで保存状態を確認してください。');
+      if (accountKey() !== account) throw new Error('アカウントが変わりました。Xで保存状態を確認してください。');
       if (!response?.ok || response.verified !== true) throw new Error(response?.error ?? 'Xのブックマーク追加の応答を確認できません。');
       const updated = currentArticle(id, article);
       if (updated) confirmedBookmarks.set(updated, { id, account });
@@ -103,7 +94,7 @@
     target.click();
     for (let attempt = 0; attempt < 25; attempt++) {
       await delay();
-      if (!enabled() || accountLabel() !== account) throw new Error('アカウントが変わりました。再度お試しください。');
+      if (!enabled() || accountKey() !== account) throw new Error('アカウントが変わりました。再度お試しください。');
       const updated = currentArticle(id, article);
       if (updated && control(updated, on)) return;
     }
@@ -112,28 +103,34 @@
   async function save(button: HTMLButtonElement, status: HTMLElement, article: Element, id: string): Promise<void> {
     if (!enabled()) { cleanup(); return; }
     if (postId(article) !== id || busy.has(id)) { schedule(); return; }
-    const account = accountLabel();
+    const account = accountKey();
     busy.add(id); refresh(button, article); showSpecialStatus(id, 'いいね・ブックマークを設定しています...');
     try {
       await folderReady;
       const errors: string[] = [];
+      let liked = false;
       let bookmarked = false;
       for (const [off, on, label] of [['like', 'unlike', 'いいね'], ['bookmark', 'removeBookmark', 'ブックマーク']]) {
-        try { await activateControl(article, id, off, on, label, account); if (off === 'bookmark') bookmarked = true; }
+        try {
+          await activateControl(article, id, off, on, label, account);
+          if (off === 'like') liked = true;
+          else bookmarked = true;
+        }
         catch (error) { errors.push(error instanceof Error ? error.message : String(error)); }
       }
       let folderName: string | undefined;
       if (folderConfigured && bookmarked) {
         try {
-          if (!enabled() || accountLabel() !== account) throw new Error('アカウントが変わりました。再度お試しください。');
+          if (!enabled() || accountKey() !== account) throw new Error('アカウントが変わりました。再度お試しください。');
           showSpecialStatus(id, '指定フォルダへ登録しています...');
           const response = await chrome.runtime.sendMessage({ type: 'SPECIAL_SAVE_FOLDER', postId: id });
-          if (accountLabel() !== account) throw new Error('アカウントが変わりました。Xで保存状態を確認してください。');
+          if (accountKey() !== account) throw new Error('アカウントが変わりました。Xで保存状態を確認してください。');
           if (!response?.ok) throw new Error(response?.error ?? 'フォルダ登録の応答を確認できません。');
           folderName = response.folder?.name;
           if (!response.configured) errors.push('このログインにはフォルダ登録先が設定されていません。通常のブックマークのみ保存しました。');
         } catch (error) { errors.push(`フォルダ登録: ${error instanceof Error ? error.message : String(error)}`); }
       }
+      if (errors.length && liked && bookmarked) errors.unshift('いいね・通常のブックマーク済み。フォルダ登録は未完了です。');
       showSpecialStatus(id, errors.length ? errors.join(' ') : folderName ? `いいね・ブックマーク済み / フォルダ「${folderName}」に登録済み` : 'いいね・ブックマーク済み');
     } catch (error) {
       if (!enabled()) { cleanup(); return; }
@@ -176,23 +173,25 @@
   }
   function scan(): void {
     if (!enabled()) { cleanup(); return; }
-    const root = document.querySelector('[data-testid="primaryColumn"]') ?? document.querySelector('main');
+    const root = timelineRoot(document);
     if (!root) return;
+    const account = accountKey();
     const placedRows: Element[] = [];
-    for (const article of Array.from(root.querySelectorAll('article'))) {
+    for (const article of postContainers(root)) {
       const id = postId(article);
-      const group = Array.from(article.querySelectorAll('[role="group"]')).filter(node => node.closest('article') === article && node.querySelector('[data-testid="reply"], [data-testid="like"], [data-testid="unlike"]')).pop();
-      const existing = Array.from(article.querySelectorAll(`[${marker}]`)).find(node => node.closest('article') === article);
-      if (id && group && existing?.getAttribute(marker) === id) {
-        if (group.nextElementSibling !== existing) group.after(existing);
+      const group = actionBar(article);
+      const existing = Array.from(article.querySelectorAll(`[${marker}]`)).find(node => owns(article, node));
+      if (id && existing?.getAttribute(marker) === id) {
+        if (group && group.nextElementSibling !== existing) group.after(existing);
+        if (!group && existing.parentElement !== article) article.append(existing);
         placedRows.push(existing);
         const status = existing.querySelector('[role="status"]');
         const text = specialStatus.get(id);
         if (status && text !== undefined && status.textContent !== text) status.textContent = text;
-        refresh(existing.querySelector('button')!, article); continue;
+        refresh(existing.querySelector('button')!, article, id, account); continue;
       }
       existing?.remove();
-      if (!id || !group) continue;
+      if (!id) continue;
       const row = document.createElement('div'); row.setAttribute(marker, id);
       row.style.cssText = 'display:flex;flex-direction:column;align-items:flex-start;gap:4px;box-sizing:border-box;width:100%;min-width:0;grid-column:1 / -1;white-space:normal;overflow-wrap:anywhere;font:inherit;color:inherit;';
       const button = document.createElement('button'); button.type = 'button'; button.textContent = '特別保存';
@@ -209,7 +208,8 @@
       row.addEventListener('click', event => event.stopPropagation());
       button.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); if (!button.disabled) void save(button, status, article, id); });
       localButton.addEventListener('click', event => { event.preventDefault(); event.stopPropagation(); if (!localButton.disabled) void localSave(localButton, localStatus, article, id); });
-      group.after(row); refresh(button, article);
+      if (group) group.after(row); else article.append(row);
+      refresh(button, article, id, account);
       placedRows.push(row);
     }
     // Read computed styles together before changing which parents wrap.
@@ -219,7 +219,7 @@
     }));
     for (const row of placedRows) row.toggleAttribute(wrapMarker, horizontalRows.has(row));
   }
-  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-testid', 'class', 'style'] });
+  observer.observe(document.documentElement, { childList: true, subtree: true, attributes: true, attributeFilter: ['data-testid', 'class', 'style', 'href', 'aria-pressed', 'aria-label'] });
   document.addEventListener('visibilitychange', check);
   window.addEventListener('resize', schedule);
   scan();
