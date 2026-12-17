@@ -1,15 +1,16 @@
 import { parseBookmarkPage, BookmarkPage } from './bookmarks.js';
 import { network, assertBookmarkScope } from './sources.js';
+import { clientAssets, clientScripts, graphqlOperation, graphqlPayload, isLoginUrl, observeGraphqlRequests } from './x-client.js';
 
-type DirectTemplate = { scope: string; route?: string; authorization?: string; features?: Record<string, boolean>; at: number };
+type DirectTemplate = { scope: string; route?: string; authorization?: string; features?: Record<string, boolean>; at: number; method?: 'GET' | 'POST'; payload?: Record<string, unknown>; tabId?: number; bookmarkFeatures?: Record<string, boolean>; clientHeaders?: Record<string, string> };
 type DirectIdentity = { storeId: string; csrf: string; scope: string };
 const DIRECT_KEY = 'bookmarkDirect:';
 const ORIGIN = 'https://x.com';
 const BOOTSTRAP_TAB_KEY = 'bookmarkBootstrapTab';
 const BOOTSTRAP_READY_KEY = 'bookmarkBootstrapReady:';
 const validRoute = (raw: string): boolean => {
-  try { const u = new URL(raw); return u.origin === ORIGIN && /^\/i\/api\/graphql\/[A-Za-z0-9_-]+\/Bookmarks$/.test(u.pathname); }
-  catch { return false; }
+  const operation = graphqlOperation(raw);
+  return operation === 'Bookmarks' || operation === 'BookmarkTimeline' && new URL(raw).origin === 'https://api.x.com';
 };
 export function featureValues(text: string): Record<string, boolean> {
   const values: Record<string, boolean> = {};
@@ -47,10 +48,10 @@ export class DirectBookmarks {
   private fingerprint?: { auth: string; value: string };
   constructor() {
     this.recovery = this.cleanupBootstrap().catch(() => {});
-    chrome.webRequest.onBeforeSendHeaders.addListener(details => {
-      if (details.method !== 'GET' || details.tabId < 0) return;
-      this.captures = this.captures.then(() => this.capture(details)).catch(() => {});
-    }, { urls: [`${ORIGIN}/i/api/graphql/*`] }, ['requestHeaders']);
+    observeGraphqlRequests(validRoute, (details, payload) => {
+      if (details.method === 'POST' && !payload) return;
+      this.captures = this.captures.then(() => this.capture(details, payload)).catch(() => {});
+    });
   }
   private async cookieStore(tabId: number): Promise<string> {
     const stores = await chrome.cookies.getAllCookieStores();
@@ -58,8 +59,8 @@ export class DirectBookmarks {
     if (!store) throw new Error('Xのログイン状態を確認するブラウザーの領域を特定できません。');
     return store.id;
   }
-  private async identity(storeId: string): Promise<DirectIdentity> {
-    const cookies = await chrome.cookies.getAll({ url: ORIGIN + '/', storeId });
+  private async identity(storeId: string, origin = ORIGIN): Promise<DirectIdentity> {
+    const cookies = await chrome.cookies.getAll({ url: origin + '/', storeId });
     const auth = cookies.find(cookie => cookie.name === 'auth_token')?.value;
     const csrf = cookies.find(cookie => cookie.name === 'ct0')?.value;
     if (!auth || !csrf) throw new Error('Xにログインしてから再試行してください。');
@@ -77,33 +78,51 @@ export class DirectBookmarks {
     return this.identity(storeId);
   }
   async sessionIdentity(storeId: string): Promise<DirectIdentity> { return this.identity(storeId); }
+  async routeIdentity(identity: DirectIdentity, route: string): Promise<DirectIdentity> {
+    const origin = new URL(route).origin;
+    if (origin === ORIGIN) return identity;
+    if (origin !== 'https://api.x.com') throw new Error('X以外の取得先は使用できません。');
+    const endpoint = await this.identity(identity.storeId, origin);
+    if (endpoint.scope !== identity.scope) throw new Error('XのAPIとページのログイン・アカウントが一致しません。');
+    return endpoint;
+  }
   async clientSession(storeId: string, scope: string): Promise<{ authorization?: string; features: Record<string, boolean> }> {
     await this.captures;
     await this.check(storeId, scope);
     const saved = (await chrome.storage.session.get(DIRECT_KEY + storeId))[DIRECT_KEY + storeId] as DirectTemplate | undefined;
     return saved?.scope === scope ? { authorization: saved.authorization, features: saved.features ?? {} } : { features: {} };
   }
-  private async capture(details: chrome.webRequest.OnBeforeSendHeadersDetails): Promise<void> {
+  private async capture(details: chrome.webRequest.OnBeforeSendHeadersDetails, payload?: Record<string, unknown>): Promise<void> {
     const headers = new Map((details.requestHeaders ?? []).map(header => [header.name.toLowerCase(), header.value ?? '']));
     const authorization = headers.get('authorization');
-    if (!authorization?.startsWith('Bearer ')) return;
+    if (!authorization?.startsWith('Bearer ') || headers.has('x-guest-token') || headers.has('x-act-as-user-id')) return;
     const storeId = await this.cookieStore(details.tabId);
     const identity = await this.identity(storeId);
-    if (headers.get('x-csrf-token') !== identity.csrf) return;
+    if (headers.get('x-csrf-token') !== (await this.routeIdentity(identity, details.url)).csrf) return;
     const key = DIRECT_KEY + storeId;
     const old = (await chrome.storage.session.get(key))[key] as DirectTemplate | undefined;
     const url = new URL(details.url);
-    let features: Record<string, boolean> = {};
-    try { features = JSON.parse(url.searchParams.get('features') ?? '{}'); } catch { return; }
-    features = Object.fromEntries(Object.entries(features).filter(([, value]) => typeof value === 'boolean'));
+    const rawFeatures = payload?.features ?? graphqlPayload(url.searchParams.get('features') ?? '{}');
+    const features = Object.fromEntries(Object.entries(rawFeatures ?? {}).filter((entry): entry is [string, boolean] => typeof entry[1] === 'boolean'));
+    const variables = payload?.variables ?? graphqlPayload(url.searchParams.get('variables') ?? '{}');
+    const bookmark = validRoute(details.url) && !!variables && typeof variables === 'object' && !Array.isArray(variables);
+    const clientHeaders = Object.fromEntries(['x-twitter-auth-type', 'x-twitter-active-user', 'x-twitter-client-language'].flatMap(name => {
+      const value = headers.get(name);
+      return value ? [[name, value]] : [];
+    }));
     const same = old?.scope === identity.scope;
     const next: DirectTemplate = {
-      scope: identity.scope, authorization, at: Date.now(),
-      route: validRoute(details.url) ? details.url : same ? old?.route : undefined,
+      scope: identity.scope, authorization: !bookmark && same && old.route ? old.authorization : authorization, at: Date.now(),
+      route: bookmark ? details.url : same ? old?.route : undefined,
+      method: bookmark ? (payload ? 'POST' : 'GET') : same ? old?.method : undefined,
+      payload: bookmark ? payload && { variables, features: payload.features, fieldToggles: payload.fieldToggles, queryId: payload.queryId } : same ? old?.payload : undefined,
+      bookmarkFeatures: bookmark ? features : same ? old?.bookmarkFeatures : undefined,
+      clientHeaders: bookmark ? clientHeaders : same ? old?.clientHeaders : undefined,
+      tabId: bookmark ? details.tabId : same ? old?.tabId : undefined,
       features: { ...(same ? old?.features : {}), ...features },
     };
     // X sends many GraphQL requests; skip unchanged writes, but keep the 1-hour freshness alive.
-    if (old && same && old.authorization === next.authorization && old.route === next.route && Date.now() - old.at < 300000 &&
+    if (old && same && old.authorization === next.authorization && old.route === next.route && old.method === next.method && old.tabId === next.tabId && JSON.stringify(old.payload) === JSON.stringify(next.payload) && JSON.stringify(old.bookmarkFeatures) === JSON.stringify(next.bookmarkFeatures) && JSON.stringify(old.clientHeaders) === JSON.stringify(next.clientHeaders) && Date.now() - old.at < 300000 &&
       Object.keys(next.features!).length === Object.keys(old.features ?? {}).length && Object.entries(next.features!).every(([name, value]) => old.features?.[name] === value)) return;
     await chrome.storage.session.set({ [key]: next });
   }
@@ -112,7 +131,13 @@ export class DirectBookmarks {
     const timer = setTimeout(() => controller.abort(), 15000);
     try {
       const response = await fetch(url, { ...init, signal: controller.signal });
-      if (!response.ok) throw Object.assign(new Error(`ブックマークのデータ取得に失敗しました（HTTP ${response.status}）。`), { status: response.status });
+      if (!response.ok) {
+        const seconds = response.status === 429 ? response.headers?.get('x-rate-limit-reset') : null;
+        const reset = seconds && /^\d{1,10}$/.test(seconds) ? Number(seconds) * 1000 : 0;
+        const retryAt = response.status === 429 ? (reset > Date.now() ? reset : Date.now() + 15 * 60_000) : undefined;
+        const retry = retryAt ? ` 再開できる目安: ${new Date(retryAt).toLocaleString('ja-JP')}。` : '';
+        throw Object.assign(new Error(`ブックマークのデータ取得に失敗しました（HTTP ${response.status}）。${retry}`), { status: response.status, retryAt });
+      }
       return response;
     } catch (error) {
       if (controller.signal.aborted) throw new Error('ブックマークの通信が時間切れになりました。取得位置は保持します。');
@@ -127,24 +152,29 @@ export class DirectBookmarks {
     if (old?.route && validRoute(old.route) && old.authorization && Date.now() - old.at < 3600000) return old;
     // Try text-only discovery before resorting to a temporary native X page.
     const response = await this.request(ORIGIN + '/i/bookmarks', { credentials: 'include' });
-    if (/\/login|\/i\/flow\/login/.test(response.url)) throw new Error('Xにログインしてから再試行してください。');
+    if (isLoginUrl(response.url)) throw new Error('Xにログインしてから再試行してください。');
     const html = await response.text();
     const values = { ...old?.features, ...featureValues(html) };
-    const assets = [...new Set(Array.from(html.matchAll(/https:\/\/abs\.twimg\.com\/responsive-web\/[A-Za-z0-9_./-]+\.js/g), match => match[0]))];
-    assets.sort((a, b) => Number(!a.includes('/main.')) - Number(!b.includes('/main.')));
+    const assets = clientAssets(html);
     let authorization = old?.authorization;
-    // Fetch in parallel, but evaluate and fail in the original order.
-    const scripts = assets.slice(0, 6).map(asset => this.request(asset, { credentials: 'omit', redirect: 'error' }).then(response => response.text()));
-    for (const script of scripts) script.catch(() => {});
-    for (const script of scripts) {
-      const js = await script;
-      const token = /["'](AAAAAAA[A-Za-z0-9%_-]{30,})["']/.exec(js)?.[1];
-      if (token) authorization = `Bearer ${token}`;
-      const config = clientBookmarkConfig(js, values);
-      if (config && (config.authorization || authorization)) {
-        const result: DirectTemplate = { scope: identity.scope, route: config.route, features: config.features, authorization: config.authorization ?? authorization, at: Date.now() };
-        await chrome.storage.session.set({ [key]: result });
-        return result;
+    const pending: string[] = [];
+    for await (const batch of clientScripts(assets, assets.some(url => url.includes('/x-web/')) ? 40 : 6)) {
+      const scripts = batch.flatMap(script => script.status === 'fulfilled' ? [script.value] : []);
+      for (const js of scripts) {
+        for (const [name, value] of Object.entries(featureValues(js))) if (!(name in values)) values[name] = value;
+        const token = /["'](AAAAAAA[A-Za-z0-9%_-]{30,})["']/.exec(js)?.[1];
+        if (token) authorization = `Bearer ${token}`;
+      }
+      // Relay metadata alone cannot prove the request method or features.
+      pending.push(...scripts.filter(js => /operationName["']?\s*:\s*["']Bookmarks["']/.test(js)));
+      for (const js of pending) {
+        let config;
+        try { config = clientBookmarkConfig(js, values); } catch { continue; }
+        if (config && (config.authorization || authorization)) {
+          const result: DirectTemplate = { scope: identity.scope, route: config.route, features: config.features, authorization: config.authorization ?? authorization, at: Date.now() };
+          await chrome.storage.session.set({ [key]: result });
+          return result;
+        }
       }
     }
     throw Object.assign(new Error('Xのブックマーク取得先を確認できません。'), { discovery: true });
@@ -165,42 +195,87 @@ export class DirectBookmarks {
     // Only tabs created here are owned and closed. Existing user tabs stay open.
     const tab = await chrome.tabs.create({ windowId: original.windowId, url: ORIGIN + '/i/bookmarks', active: false });
     if (tab.id === undefined) throw new Error('初回取得用タブを開けませんでした。');
+    let shown = false;
     try {
       await chrome.storage.session.set({ [BOOTSTRAP_TAB_KEY]: { tabId: tab.id } });
       const deadline = Date.now() + 30000;
+      const showAfter = Date.now() + 5000;
+      let scrollAfter = Date.now() + 3000;
+      let scrolls = 0;
+      let consideredShowing = false;
+      let pending = '一時タブがブックマーク画面に到達していません。';
       while (Date.now() < deadline) {
         await this.check(identity.storeId, identity.scope);
         const live = await chrome.tabs.get(tab.id);
         const url = live.url ?? '';
-        if (/\/login|\/i\/flow\/login/.test(url)) throw new Error('Xにログインしてから再試行してください。');
-        if (url.startsWith(ORIGIN + '/i/bookmarks') || url === ORIGIN + '/i/history') {
+        if (isLoginUrl(url)) throw new Error('Xにログインしてから再試行してください。');
+        if (url === ORIGIN + '/i/bookmarks' || url === ORIGIN + '/i/history') {
           // The document-start reader returns native JSON, never DOM images.
           let result;
           try { result = await network(tab.id, 'bootstrap'); }
           catch (error) {
             if (live.status === 'complete') throw error;
           }
-          if (result?.available && result.page) {
+          pending = result?.scope ? 'X が表示した初回ブックマーク応答を検出できませんでした。' : 'X のページで通信監視が開始されませんでした。';
+          if (result?.scope) {
             // X may redirect to /i/history and finish its request before the
             // selected bookmark tab is mounted. Wait for the scope to settle.
             if (url === ORIGIN + '/i/history' && !String(JSON.parse(result.scope)[1] ?? '').trim()) {
+              pending = '履歴ページで選択中のタブを確認できませんでした。';
               await new Promise<void>(resolve => setTimeout(resolve, 250));
               continue;
             }
-            assertBookmarkScope(url, result.scope);
+            try { assertBookmarkScope(url, result.scope); }
+            catch (error) {
+              if (result.page) throw error;
+              pending = '履歴ページでブックマークの選択を確認できませんでした。';
+              await new Promise<void>(resolve => setTimeout(resolve, 250));
+              continue;
+            }
             await this.captures;
             await this.check(identity.storeId, identity.scope);
             const saved = (await chrome.storage.session.get(DIRECT_KEY + identity.storeId))[DIRECT_KEY + identity.storeId] as DirectTemplate | undefined;
-            if (saved?.scope === identity.scope && saved.route && validRoute(saved.route) && saved.authorization) {
+            if (saved?.scope === identity.scope && saved.tabId === tab.id && saved.route && validRoute(saved.route) && saved.authorization &&
+              (result.page || graphqlOperation(saved.route) === 'BookmarkTimeline')) {
+              const first = result.page ?? await this.fetchPage(identity.storeId, identity.scope);
               await chrome.storage.session.set({ [BOOTSTRAP_READY_KEY + identity.storeId]: identity.scope });
-              return result.page;
+              return first;
+            }
+            if (result.page) pending = '初回応答は取得しましたが、続きに必要な同じタブのX通信設定を確認できませんでした。';
+            else if (result.observedXWebPage) pending = 'Xが続きのページを読み込みましたが、同じタブの通信設定を確認できませんでした。';
+            else if (scrolls) pending = '一時タブをスクロールしましたが、Xの続き取得を検出できませんでした。';
+            else if (shown) pending = '一時タブを表示しましたが、X のブックマーク一覧を取得できませんでした。';
+            // The new history page may mount its tab header while keeping all
+            // bookmark posts unrendered until the tab first becomes visible.
+            if (!result.page && !result.observedXWebPage && !result.xWebTimeline && url === ORIGIN + '/i/history' &&
+              live.status === 'complete' && live.active === false && !consideredShowing && Date.now() >= showAfter) {
+              consideredShowing = true;
+              if ((await chrome.tabs.get(originalTabId).catch(() => undefined))?.active) {
+                await chrome.tabs.update(tab.id, { active: true });
+                shown = true;
+              }
+            }
+            if (!result.page && !result.observedXWebPage && result.xWebTimeline && scrolls < 4 && Date.now() >= scrollAfter) {
+              scrolls++;
+              scrollAfter = Date.now() + 1500;
+              await network(tab.id, 'load-native-next', undefined, result.scope);
             }
           }
         }
         await new Promise<void>(resolve => setTimeout(resolve, 250));
       }
-      throw new Error('初回のブックマーク通信を30秒以内に確認できませんでした。');
+      throw new Error(`初回のブックマーク通信を30秒以内に確認できませんでした。 ${pending}`);
     } finally {
+      if (shown) {
+        // Restore the tab we replaced only while the temporary tab is still
+        // selected. Closing it must never undo the user's later tab choice.
+        try {
+          const previous = await chrome.tabs.get(originalTabId);
+          if (previous.windowId === original.windowId && (await chrome.tabs.get(tab.id)).active) {
+            await chrome.tabs.update(originalTabId, { active: true });
+          }
+        } catch { /* Chrome selects a remaining tab when the temporary one closes. */ }
+      }
       // Also close on timeout, logout, parsing error and failed initialization.
       try { await chrome.tabs.remove(tab.id); }
       catch {
@@ -241,14 +316,29 @@ export class DirectBookmarks {
   async check(storeId: string, expectedScope: string): Promise<void> {
     if ((await this.identity(storeId)).scope !== expectedScope) throw new Error('Xのログイン・アカウントが変わりました。元のアカウントで再開してください。');
   }
-  async page(storeId: string, expectedScope: string, cursor?: string): Promise<BookmarkPage> {
+  async page(storeId: string, expectedScope: string, cursor?: string, resumeTabId?: number): Promise<BookmarkPage> {
     if (!cursor && this.initialPages.has(expectedScope)) {
       await this.check(storeId, expectedScope);
       const page = this.initialPages.get(expectedScope)!;
       this.initialPages.delete(expectedScope);
       return page;
     }
-    return this.fetchPage(storeId, expectedScope, cursor);
+    try { return await this.fetchPage(storeId, expectedScope, cursor); }
+    catch (error) {
+      if (!cursor || resumeTabId === undefined || !(error as { discovery?: boolean })?.discovery) throw error;
+      // An extension reload clears the learned route, even when the cursor is durable.
+      // Use the native initialization response only to learn the route.
+      await this.recovery;
+      const identity = await this.identity(storeId);
+      if (identity.scope !== expectedScope) throw new Error('Xのログイン・アカウントが変わりました。取得位置を保持して停止します。');
+      const store = (await chrome.cookies.getAllCookieStores()).find(candidate => candidate.id === storeId);
+      const tabs = (await Promise.all((store?.tabIds ?? []).map(id => chrome.tabs.get(id).catch(() => undefined)))).filter(tab => tab?.id !== undefined);
+      const anchor = tabs.find(tab => tab?.id === resumeTabId && tab.active) ?? tabs.find(tab => tab?.active) ??
+        tabs.find(tab => tab?.id === resumeTabId) ?? tabs[0];
+      if (anchor?.id === undefined) throw error;
+      await this.bootstrap(identity, anchor.id);
+      return this.fetchPage(storeId, expectedScope, cursor);
+    }
   }
   private async fetchPage(storeId: string, expectedScope: string, cursor?: string): Promise<BookmarkPage> {
     const identity = await this.identity(storeId);
@@ -256,26 +346,36 @@ export class DirectBookmarks {
     const template = await this.template(identity);
     const url = new URL(template.route!);
     if (!validRoute(url.toString())) throw new Error('ブックマーク以外の取得先は使用できません。');
-    const variables = { count: 20, includePromotedContent: false, ...(cursor ? { cursor } : {}) };
-    url.searchParams.set('variables', JSON.stringify(variables));
-    url.searchParams.set('features', JSON.stringify(template.features ?? {}));
+    const endpointIdentity = await this.routeIdentity(identity, url.href);
+    const post = template.method === 'POST';
+    const recorded = template.payload?.variables ?? graphqlPayload(url.searchParams.get('variables') ?? '{}');
+    const defaults = post || url.origin === 'https://api.x.com' ? {} : { count: 20, includePromotedContent: false };
+    const variables = { ...defaults, ...(recorded as Record<string, unknown>), cursor: cursor ?? (graphqlOperation(url.href) === 'BookmarkTimeline' ? null : undefined) };
+    if (!post) url.searchParams.set('variables', JSON.stringify(variables));
+    if (!post && url.origin === ORIGIN) url.searchParams.set('features', JSON.stringify(template.bookmarkFeatures ?? template.features ?? {}));
     let response: Response;
     try {
-      response = await this.request(url.toString(), { credentials: 'include', redirect: 'error', headers: {
-        authorization: template.authorization!, 'x-csrf-token': identity.csrf,
-        'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-active-user': 'yes',
+      response = await this.request(url.toString(), { credentials: 'include', redirect: 'error', ...(post ? { method: 'POST', body: JSON.stringify({ ...template.payload, variables }) } : {}), headers: {
+        ...(post ? { 'content-type': 'application/json' } : {}),
+        authorization: template.authorization!, 'x-csrf-token': endpointIdentity.csrf,
+        ...(url.origin === ORIGIN ? { 'x-twitter-auth-type': 'OAuth2Session', 'x-twitter-active-user': 'yes' } : {}),
+        ...template.clientHeaders,
       } });
     } catch (error) {
       // Keep learned settings for rate limits, server errors, timeouts and network
       // failures; only a rejected request means the operation or token is stale.
       const status = (error as { status?: unknown })?.status;
       if (typeof status === 'number' && status >= 400 && status < 500 && status !== 408 && status !== 429) await chrome.storage.session.remove(DIRECT_KEY + storeId);
+      if (cursor && (status === 401 || status === 403)) {
+        throw new Error(`Xがブックマークの続きの取得を拒否しました（HTTP ${status}）。取得位置を保持しました。Xのログイン状態を確認して再試行してください。`);
+      }
       throw error;
     }
     try {
       const body = await response.json();
       await this.check(storeId, expectedScope);
-      return parseBookmarkPage(body);
+      await this.routeIdentity(identity, url.href);
+      return parseBookmarkPage(body, cursor);
     } catch (error) {
       await chrome.storage.session.remove(DIRECT_KEY + storeId);
       throw error;

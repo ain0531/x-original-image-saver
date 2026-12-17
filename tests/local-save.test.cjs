@@ -25,7 +25,8 @@ test('local save binds to sender tab and explicit post, uses normal folder and e
   assert.equal((await local(h)).ok, true); const result = await done(h);
   assert.equal(result.stats.success, 2); assert.equal(result.job.postId, '202'); assert.equal(result.job.tabId, 1);
   assert.equal(result.job.saveAs, false); assert.ok(h.calls.every(call => call.saveAs === false && call.filename.startsWith('ローカル/')));
-  assert.equal(h.injections[0].target.tabId, 1); assert.deepEqual(Array.from(h.injections[0].args), [true, '202']);
+  const injected = h.injections.find(call => call.func);
+  assert.equal(injected.target.tabId, 1); assert.deepEqual(Array.from(injected.args), [true, '202']);
   const status = await h.request({ type: 'GET_LOCAL_SAVE_STATUS', postId: '202', jobId: result.job.id }, sender(h));
   assert.equal(status.stats.success, 2);
   const other = await h.request({ type: 'GET_LOCAL_SAVE_STATUS', postId: '101', jobId: result.job.id }, sender(h));
@@ -64,7 +65,7 @@ test('failed local work stays recorded but does not block another post or a retr
   h.snap.posts = ['202']; h.snap.urls = ['https://pbs.twimg.com/media/A.jpg']; h.chrome.downloads.download = download;
   assert.equal((await local(h)).ok, true);
   assert.equal((await done(h)).stats.success, 1);
-  assert.ok(h.injections.filter(call => call.world !== 'MAIN').every(call => call.args[1] === '202' || call.args[1] === '303'));
+  assert.ok(h.injections.filter(call => call.world !== 'MAIN' && call.func).every(call => call.args[1] === '202' || call.args[1] === '303'));
   assert.equal(h.calls.length, 2);
 });
 
@@ -81,7 +82,7 @@ test('actual DOM selection uses clicked ID even when a different post is first v
   h.context.document = { querySelector: selector => selector.includes('AccountSwitcher') ? null : root, documentElement: { scrollHeight: 1000 } };
   h.context.location = { href: 'https://x.com/home', pathname: '/home' }; h.context.performance = { timeOrigin: 1 };
   h.context.window = { scrollY: 0, innerHeight: 900, scrollBy: () => { throw new Error('No scrolling'); } };
-  h.chrome.scripting.executeScript = async options => options.world === 'MAIN' ? [{ result: { posts: [{ postId: '202', complete: true, urls: ['https://pbs.twimg.com/media/RIGHT.jpg'] }] } }] : [{ result: await options.func(...options.args) }];
+  h.chrome.scripting.executeScript = async options => options.files ? [] : options.world === 'MAIN' ? [{ result: { posts: [{ postId: '202', complete: true, urls: ['https://pbs.twimg.com/media/RIGHT.jpg'] }] } }] : [{ result: await options.func(...options.args) }];
   const snap = await h.context.snapshot(1, true, '202');
   assert.deepEqual(Array.from(snap.posts), ['202']); assert.ok(snap.urls.every(url => url.includes('RIGHT')));
 });
@@ -111,13 +112,17 @@ test('already open page recovers missing MAIN reader and saves all four attachme
   const root = { querySelector: () => null, querySelectorAll: () => [article] };
   h.context.document = { querySelector: selector => selector.includes('AccountSwitcher') ? { textContent: 'user' } : root, documentElement: { scrollHeight: 1000 } };
   h.context.location = { href: h.snap.pageUrl, origin: 'https://x.com', pathname: '/home' };
-  h.context.performance = { timeOrigin: 1 }; h.context.Headers = Headers; h.context.Request = Request;
+  h.context.performance = { timeOrigin: 1, now: () => performance.now() }; h.context.Headers = Headers; h.context.Request = Request;
   class XHR { open() {} setRequestHeader() {} send() {} }
   h.context.XMLHttpRequest = XHR;
   h.context.window = { scrollY: 0, innerHeight: 900, fetch: async () => { throw new Error('Network is unnecessary'); } };
   let installs = 0;
   h.chrome.scripting.executeScript = async options => {
-    if (options.files) { installs++; vm.runInContext(fs.readFileSync(options.files[0], 'utf8'), h.context); return []; }
+    if (options.files) {
+      if (options.world === 'MAIN') installs++;
+      for (const file of options.files) vm.runInContext(fs.readFileSync(file, 'utf8'), h.context);
+      return [];
+    }
     return [{ result: await options.func(...options.args) }];
   };
   assert.equal((await local(h)).ok, true); const result = await done(h);

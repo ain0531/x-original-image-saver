@@ -1,4 +1,5 @@
 import { Media, isOriginalDownload, isMediaDownload, parseMediaUrl, mediaKey, historyKey } from "./media.js";
+import { XSource, xSourceKey, xSourceMetadata, xSourcePair } from './x-source.js';
 export type SavedImage = { savedAt: number; quality: "orig" | "best-mp4" | "unknown"; downloadId?: number; url?: string; bitrate?: number; postId?: string };
 const HISTORY_PREFIX = "savedImage:";
 const MIGRATED = "imageHistoryMigratedV2";
@@ -97,16 +98,33 @@ export class ImageHistory {
   }
   // Index every file seen with its post, and add the post to saved records that lack it.
   // The index is a lookup for search only; it never creates a saved state.
-  async rememberPosts(media: Media[]): Promise<void> {
+  async rememberPosts(media: Media[], imageSources: XSource[] = []): Promise<void> {
     const known = media.filter(m => m.postId && /^\d+$/.test(m.postId));
-    if (!known.length) return;
+    if (!known.length && !imageSources.length) return;
     await this.ensure();
     const stored = await chrome.storage.local.get([...known.map(historyKey), ...known.map(postIndexKey)]) as Record<string, any>;
-    const rows: Record<string, SavedImage | string> = {};
+    const rows: Record<string, SavedImage | string | Partial<XSource & { verified: true }>> = {};
+    const sources: XSource[] = [];
     for (const m of known) {
       const record = stored[historyKey(m)] as SavedImage | undefined;
       if (record && !record.postId) rows[historyKey(m)] = { ...record, postId: m.postId };
       if (stored[postIndexKey(m)] !== m.postId) rows[postIndexKey(m)] = m.postId!;
+      if (!m.kind) {
+        for (const id of [stored[postIndexKey(m)], record?.postId, m.postId]) {
+          const pair = xSourcePair(m.mediaId, id);
+          if (pair) sources.push(pair);
+        }
+      }
+    }
+    const pairs = [...sources, ...imageSources];
+    const verified = new Set(imageSources.map(xSourceKey));
+    const oldSources = pairs.length ? await chrome.storage.local.get([...new Set(pairs.map(xSourceKey))]) : {};
+    for (const pair of pairs) {
+      const key = xSourceKey(pair);
+      rows[key] = {
+        ...xSourceMetadata(oldSources[key]), ...rows[key] as Partial<XSource>, ...xSourceMetadata(pair),
+        ...(verified.has(key) || (oldSources[key] as { verified?: boolean } | undefined)?.verified === true ? { verified: true } : {}),
+      };
     }
     if (Object.keys(rows).length) await chrome.storage.local.set(rows);
   }

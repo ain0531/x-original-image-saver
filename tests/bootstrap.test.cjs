@@ -8,6 +8,122 @@ const unknownClient = h => {
   h.context.fetch = async (raw, init) => raw.includes('/i/bookmarks') ? { ok: true, url: raw, text: async () => '<html>Unknown client</html>' } : fetch(raw, init);
 };
 
+test('new X onboarding is reported as login required without opening another tab', async () => {
+  const h = harness();
+  h.context.fetch = async () => ({ ok: true, url: 'https://x.com/i/jf/onboarding/web?redirect_after_login=%2Fi%2Fbookmarks&mode=login' });
+  const result = await start(h);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /Xにログインしてから/);
+  assert.equal(h.createdTabs.length, 0);
+});
+
+test('native api.x.com POST initializes from its owned tab and replays pagination', async () => {
+  const h = harness();
+  unknownClient(h);
+  const observe = h.observe;
+  h.observe = details => {
+    const url = 'https://api.x.com/graphql/CAPTURED/Bookmarks';
+    const payload = { variables: { count: 5 }, features: { native: true }, fieldToggles: { article: false }, queryId: 'CAPTURED' };
+    const request = { ...details, method: 'POST', url, requestId: 'observed-post' };
+    h.observeBody({ ...request, requestBody: { raw: [{ bytes: new TextEncoder().encode(JSON.stringify(payload)).buffer }] } });
+    observe(request);
+  };
+  nativeBootstrap(h, page(['A'], 'next'));
+  h.pages.push(page(['B']));
+  assert.equal((await start(h)).ok, true);
+  const result = await h.done();
+  assert.equal(result.stats.success, 2);
+  assert.equal(result.job.rounds, 2);
+  assert.deepEqual(h.removedTabs, [2]);
+  const [request] = h.directRequests;
+  assert.equal(request.url, 'https://api.x.com/graphql/CAPTURED/Bookmarks');
+  assert.equal(request.init.method, 'POST');
+  assert.deepEqual(JSON.parse(request.init.body), { variables: { count: 5, cursor: 'next' }, features: { native: true }, fieldToggles: { article: false }, queryId: 'CAPTURED' });
+});
+
+for (const mode of ['already-rendered', 'unrendered', 'user-switches-before', 'user-switches-after']) test(`x-web history initialization with ${mode}`, async () => {
+  const h = harness(); unknownClient(h);
+  const url = new URL('https://api.x.com/graphql/OBSERVED/BookmarkTimeline');
+  const feature = '__relay_internal__pv__exampleenabledrelayprovider';
+  url.searchParams.set('variables', JSON.stringify({ count: 20, cursor: 'native', [feature]: true }));
+  h.chrome.cookies.getAllCookieStores = async () => [{ id: '0', tabIds: [1, 2] }];
+  h.backgroundSnap.pageUrl = 'https://x.com/i/history';
+  const scope = JSON.stringify([h.backgroundSnap.pageUrl, 'ブックマーク', 'account']);
+  let activeTabId = mode === 'user-switches-before' ? 3 : 1;
+  const activatedTabs = [];
+  const getTab = h.chrome.tabs.get;
+  h.chrome.tabs.get = async id => ({ ...await getTab(id), active: id === activeTabId });
+  h.chrome.tabs.update = async (id, options) => {
+    assert.deepEqual(Object.keys(options), ['active']);
+    assert.equal(options.active, true);
+    activeTabId = id;
+    activatedTabs.push(id);
+    return h.chrome.tabs.get(id);
+  };
+  let scrolled = 0;
+  h.chrome.scripting.executeScript = async options => {
+    assert.equal(options.target.tabId, 2);
+    if (options.args[0] === 'load-native-next') {
+      assert.equal(options.args[2], scope);
+      scrolled++;
+      h.observe({ method: 'GET', tabId: 2, url: url.href, requestHeaders: [{ name: 'authorization', value: 'Bearer native-data' }, { name: 'x-csrf-token', value: 'csrf-test' }] });
+      if (mode === 'user-switches-after') activeTabId = 3;
+    }
+    return [{ result: { available: false, scope, documentId: 2, xWebTimeline: mode === 'already-rendered' || activeTabId === 2 } }];
+  };
+  let now = Date.now();
+  h.context.Date = class extends Date { static now() { return now; } };
+  h.context.setTimeout = (callback, ms) => { now += ms; return setImmediate(callback); };
+  h.context.clearTimeout = clearImmediate;
+  const relayPage = (id, cursor) => {
+    const body = page([id], cursor);
+    const instruction = body.data.bookmark_timeline_v2.timeline.instructions[0];
+    instruction.__typename = instruction.type;
+    delete instruction.type;
+    instruction.entries = instruction.entries.map(({ entryId, content }) => {
+      if (content.cursorType) return {
+        entry_id: entryId,
+        content: { __typename: 'TimelineTimelineCursor', cursor_type: content.cursorType, value: content.value },
+      };
+      const result = content.itemContent.tweet_results.result;
+      result.media_entities2 = result.legacy.extended_entities.media;
+      delete result.legacy.extended_entities;
+      if (id === 'B') result.media_entities2 = [{
+        type: 'video', id_str: '123',
+        video_info: { variants: [
+          { bitrate: 256000, content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/123/pu/vid/320x180/low.mp4' },
+          { bitrate: 2176000, content_type: 'video/mp4', url: 'https://video.twimg.com/ext_tw_video/123/pu/vid/1280x720/high.mp4' },
+        ] },
+      }];
+      return {
+        entry_id: entryId,
+        content: { __typename: 'TimelineTimelineItem', content: { __typename: 'TimelineTweet', tweet_results: { result } } },
+      };
+    });
+    return body;
+  };
+  h.pages.push(relayPage('A', 'next'), relayPage('B'));
+  const started = await start(h);
+  if (mode === 'user-switches-before') {
+    assert.equal(started.ok, false);
+    assert.match(started.error, /30秒以内/);
+    assert.deepEqual(activatedTabs, []);
+    assert.deepEqual(h.removedTabs, [2]);
+    assert.equal(h.calls.length, 0);
+    return;
+  }
+  assert.equal(started.ok, true, started.error);
+  const saved = await h.done();
+  assert.equal(scrolled, 1);
+  assert.equal(saved.stats.success, 2);
+  assert.equal(saved.job.rounds, 2);
+  assert.ok(h.calls.some(call => call.url.includes('/1280x720/high.mp4')));
+  const vars = h.directRequests.filter(call => call.url.includes('/BookmarkTimeline')).map(call => JSON.parse(new URL(call.url).searchParams.get('variables')));
+  assert.deepEqual(vars, [{ count: 20, cursor: null, [feature]: true }, { count: 20, cursor: 'next', [feature]: true }]);
+  assert.deepEqual(activatedTabs, mode === 'unrendered' ? [2, 1] : mode === 'user-switches-after' ? [2] : []);
+  assert.deepEqual(h.removedTabs, [2]);
+});
+
 test('unknown client initializes from one inactive native tab, closes it and continues via data', async () => {
   const h = harness(); unknownClient(h); nativeBootstrap(h, page(['A', 'B'], 'next'));
   h.pages.push(page(['C']));
@@ -68,9 +184,24 @@ test('native initialization timeout closes the temporary tab', async () => {
   h.context.Date = class extends Date { static now() { return now; } };
   h.context.setTimeout = (callback, ms) => { now += ms; return setImmediate(callback); };
   h.context.clearTimeout = clearImmediate;
-  const result = await start(h); assert.equal(result.ok, false); assert.match(result.error, /30秒/);
+  const result = await start(h); assert.equal(result.ok, false); assert.match(result.error, /30秒.*通信監視が開始されません/);
   assert.equal(h.calls.length, 0); assert.deepEqual(h.removedTabs, [2]);
   assert.equal(h.session.bookmarkBootstrapTab, undefined);
+});
+
+test('native initialization distinguishes an available first page from missing continuation settings', async () => {
+  const h = harness(); unknownClient(h);
+  h.observe = () => {};
+  nativeBootstrap(h, page(['A'], 'next'));
+  let now = Date.now();
+  h.context.Date = class extends Date { static now() { return now; } };
+  h.context.setTimeout = (callback, ms) => { now += ms; return setImmediate(callback); };
+  h.context.clearTimeout = clearImmediate;
+  const result = await start(h);
+  assert.equal(result.ok, false);
+  assert.match(result.error, /初回応答は取得しましたが、続きに必要な同じタブのX通信設定/);
+  assert.equal(h.calls.length, 0);
+  assert.deepEqual(h.removedTabs, [2]);
 });
 
 test('logout redirect closes the initialization tab without downloading', async () => {

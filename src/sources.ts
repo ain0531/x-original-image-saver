@@ -1,6 +1,7 @@
 import { Media, parseMediaUrl, isXPage, tweetMedia } from './media.js';
 import { BookmarkPage, parseBookmarkPage } from './bookmarks.js';
-export type Snapshot = { pageUrl: string; scope: string; documentId: number; urls: string[]; posts: string[]; issues: string[]; loading: boolean; bottom: boolean; y: number; verifiedPostIds?: string[]; excludedPosts?: number; media?: Media[] };
+import { XSource, xSourceMetadata, xSourcePair } from './x-source.js';
+export type Snapshot = { pageUrl: string; scope: string; documentId: number; urls: string[]; posts: string[]; issues: string[]; loading: boolean; bottom: boolean; y: number; verifiedPostIds?: string[]; excludedPosts?: number; media?: Media[]; imageSources?: XSource[] };
 export function assertBookmarkScope(pageUrl: string, scope: string): void {
   let valid = false;
   try {
@@ -13,18 +14,15 @@ export function assertBookmarkScope(pageUrl: string, scope: string): void {
   if (!valid) throw new Error('ブックマークのページを開いてからまとめて保存してください。履歴ページでは「ブックマーク」を選択してください。');
 }
 export async function snapshot(tabId: number, current = false, targetPostId?: string): Promise<Snapshot> {
+  await chrome.scripting.executeScript({ target: { tabId }, files: ['dist/post-dom.js'] });
   const args: [boolean, string?] = targetPostId ? [current, targetPostId] : [current];
   const [injection] = await chrome.scripting.executeScript({ target: { tabId }, args, func: (current: boolean, targetPostId?: string) => {
-    const root = document.querySelector('[data-testid="primaryColumn"]') ?? document.querySelector('main');
+    const { timelineRoot, selectedTabLabel, postContainers, postId, control, accountKey } = __xPostDom;
+    const root = timelineRoot(document);
     if (!root) throw new Error('投稿一覧を確認できません。Xのページを開いてください。');
-    const selected = root.querySelector('[role="tab"][aria-selected="true"]');
-    const account = document.querySelector('[data-testid="SideNav_AccountSwitcher_Button"]')?.textContent ?? '';
-    const scope = JSON.stringify([location.href, selected?.textContent ?? '', account]);
-    let articles = Array.from(root.querySelectorAll('article'));
-    const postId = (article: Element) => {
-      const link = Array.from(article.querySelectorAll('a[href]')).find(link => link.querySelector('time') && link.closest('article') === article);
-      return link ? new URL((link as HTMLAnchorElement).href, location.href).pathname.match(/\/status\/(\d+)/)?.[1] ?? '' : '';
-    };
+    const account = accountKey(document);
+    const scope = JSON.stringify([location.href, selectedTabLabel(root), account]);
+    let articles = postContainers(root);
     if (current) {
       const id = targetPostId ?? location.pathname.match(/\/status\/(\d+)/)?.[1];
       const selected = id ? articles.find(article => postId(article) === id) : articles.find(article => {
@@ -33,7 +31,7 @@ export async function snapshot(tabId: number, current = false, targetPostId?: st
       if (!selected) throw new Error('現在の投稿を特定できません。投稿の詳細ページを開いてください。');
       articles = [selected];
     }
-    const unconfirmed = current ? [] : articles.filter(article => !Array.from(article.querySelectorAll('[data-testid="removeBookmark"]')).some(button => button.closest('article') === article));
+    const unconfirmed = current ? [] : articles.filter(article => !postId(article) || !control(article, 'removeBookmark'));
     if (!current) articles = articles.filter(article => !unconfirmed.includes(article));
     const urls = new Set<string>();
     const issues: string[] = [];
@@ -50,7 +48,7 @@ export async function snapshot(tabId: number, current = false, targetPostId?: st
       if (article.querySelector('[data-testid="sensitiveMediaInterstitial"]')) issues.push(`投稿 ${postId(article) || '不明'}: 非表示の画像があります。`);
       if (article.querySelector('[data-testid="videoPlayer"], video')) issues.push(`投稿 ${postId(article) || '不明'}: 動画の全データを確認できません。`);
     }
-    return { pageUrl: location.href, scope, documentId: performance.timeOrigin, urls: [...urls], posts: articles.map(postId), issues, excludedPosts: unconfirmed.length,
+    return { pageUrl: location.href, scope, documentId: performance.timeOrigin, urls: [...urls], posts: articles.map(article => postId(article) ?? ''), issues, excludedPosts: unconfirmed.length, imageSources: [],
       loading: !!root.querySelector('[role="progressbar"]'), y: window.scrollY,
       bottom: window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 50 };
   } });
@@ -69,7 +67,7 @@ export async function snapshot(tabId: number, current = false, targetPostId?: st
     if (metadata?.result?.readerMissing) {
       // An extension reload can leave an already open X page without its MAIN
       // reader. Install our bundled code and recover from committed post props.
-      await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['dist/bookmark-reader.js'] });
+      await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['dist/post-dom.js', 'dist/bookmark-reader.js'] });
       [metadata] = await readMetadata();
     }
     if (metadata?.result?.error) throw new Error(metadata.result.error);
@@ -77,6 +75,10 @@ export async function snapshot(tabId: number, current = false, targetPostId?: st
     for (const id of ids) {
       const record = records.find((post: any) => post.postId === id);
       if (record) result.urls.push(...record.urls);
+      if (Array.isArray(record?.sourceUrls)) for (const url of record.sourceUrls) {
+        const pair = typeof url === 'string' && record.urls.includes(url) && xSourcePair(parseMediaUrl(url)?.mediaId, id);
+        if (pair) (result.imageSources ??= []).push({ ...pair, ...xSourceMetadata(record.metadata) });
+      }
       if (record?.complete) {
         (result.verifiedPostIds ??= []).push(id);
         result.issues = result.issues.filter(issue => !issue.startsWith(`投稿 ${id}:`));
@@ -95,8 +97,8 @@ export async function snapshot(tabId: number, current = false, targetPostId?: st
   }
   return result;
 }
-export type NetworkProbe = { available: boolean; scope: string; documentId: number };
-export async function network(tabId: number, operation: 'probe' | 'page' | 'bootstrap', cursor?: string, expectedScope?: string): Promise<NetworkProbe & { page?: BookmarkPage }> {
+export type NetworkProbe = { available: boolean; scope: string; documentId: number; xWebTimeline?: boolean; observedXWebPage?: boolean };
+export async function network(tabId: number, operation: 'probe' | 'page' | 'bootstrap' | 'load-native-next', cursor?: string, expectedScope?: string): Promise<NetworkProbe & { page?: BookmarkPage }> {
   const [injection] = await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', args: [operation, cursor ?? null, expectedScope ?? null], func: async (operation: string, cursor: string | null, scope: string | null) => {
     const reader = (window as any).__xImageBookmarkReader;
     if (!reader) return { available: false, scope: '', documentId: performance.timeOrigin };
@@ -107,35 +109,41 @@ export async function network(tabId: number, operation: 'probe' | 'page' | 'boot
   const result = injection?.result;
   if (result?.error) throw new Error(result.error);
   if (!result) throw new Error('投稿データ取得に応答がありません。');
-  return { available: !!result.available, scope: result.scope, documentId: result.documentId, page: result.data ? parseBookmarkPage(result.data) : undefined };
+  return { available: !!result.available, scope: result.scope, documentId: result.documentId, xWebTimeline: result.xWebTimeline === true, observedXWebPage: result.observedXWebPage === true,
+    page: result.data ? parseBookmarkPage(result.data, operation === 'page' ? cursor : undefined) : undefined };
 }
 export function domPage(value: Snapshot): BookmarkPage {
   const issues = [...value.issues];
+  const postsByMedia = new Map(value.imageSources?.map(source => [source.mediaId, source.postId]));
   if (value.excludedPosts) issues.push(`ブックマーク済みと確認できない投稿 ${value.excludedPosts}件は保存対象から除外しました。`);
   const media = value.urls.flatMap(url => {
     const parsed = parseMediaUrl(url);
     if (!parsed) issues.push(`未対応の画像URL: ${url}`);
-    return parsed ? [parsed] : [];
+    if (!parsed) return [];
+    const postId = postsByMedia.get(parsed.mediaId);
+    return [postId ? { ...parsed, postId } : parsed];
   });
-  return { media: [...media, ...(value.media ?? [])], ended: false, issues, posts: value.posts.length, verifiedPostIds: value.verifiedPostIds ?? [] };
+  return { media: [...media, ...(value.media ?? [])], ended: false, issues, posts: value.posts.length, verifiedPostIds: value.verifiedPostIds ?? [], imageSources: value.imageSources };
 }
 // Serialize like operations for the same post and never click the unlike control.
 const likeOperations = new Map<string, Promise<void>>();
 export function likePost(tabId: number, postId: string): Promise<void> {
   const key = tabId + ':' + postId;
   const operation = (likeOperations.get(key) ?? Promise.resolve()).catch(() => {}).then(async () => {
+    await chrome.scripting.executeScript({ target: { tabId }, files: ['dist/post-dom.js'] });
     const [result] = await chrome.scripting.executeScript({ target: { tabId }, world: 'ISOLATED', args: [postId], func: async (id: string) => {
-      const root = document.querySelector('[data-testid="primaryColumn"]') ?? document.querySelector('main');
-      const matches = (article: Element) => Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href]')).some(link => link.closest('article') === article && link.querySelector('time') && new URL(link.href, location.href).pathname.match(/\/status\/(\d+)/)?.[1] === id);
-      const article = Array.from(root?.querySelectorAll('article') ?? []).find(matches);
+      const dom = __xPostDom;
+      const account = dom.accountKey(document);
+      const matches = (article: Element) => dom.postId(article) === id;
+      const article = dom.postContainers(dom.timelineRoot(document)).find(matches);
       if (!article) return { error: '対象投稿のいいねボタンを確認できません。' };
-      const control = (testId: string) => Array.from(article.querySelectorAll<HTMLElement>(`[data-testid="${testId}"]`)).find(node => node.closest('article') === article);
+      const control = (testId: string) => dom.control(article, testId);
       if (control('unlike')) return { liked: true };
       const button = control('like');
       if (!button || button.getAttribute('aria-disabled') === 'true' || (button as HTMLButtonElement).disabled) return { error: 'いいねボタンを操作できません。' };
       button.click();
       for (let attempt = 0; attempt < 25; attempt++) {
-        if (!article.isConnected || !matches(article)) return { error: 'いいねの確認中に投稿が変わりました。' };
+        if (!article.isConnected || !matches(article) || dom.accountKey(document) !== account) return { error: 'いいねの確認中に投稿・アカウントが変わりました。' };
         if (control('unlike')) return { liked: true };
         await new Promise(resolve => setTimeout(resolve, 100));
       }

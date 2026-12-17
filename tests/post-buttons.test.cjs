@@ -3,9 +3,217 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const flush = () => new Promise(resolve => setImmediate(resolve));
+test('permalink-only posts get one save row without a native action group', () => {
+  const h = buttonHarness();
+  const article = h.make('202');
+  article.children[0].children = [];
+  article.children[0].textContent = '2h';
+  const author = h.document.createElement('a');
+  author.href = 'https://x.com/user';
+  article.append(author);
+  article.children[1].remove();
+  h.articles.push(article);
+  h.mutate();
+  assert.equal(article.querySelectorAll('[data-x-original-save]').length, 1);
+  assert.equal(article.children.at(-1).getAttribute('data-x-original-save'), '202');
+});
+test('a quote permalink and media links cannot replace the outer post ID', () => {
+  const h = buttonHarness();
+  const outer = h.make('202');
+  outer.children[0].children = [];
+  const header = h.document.createElement('header');
+  header.append(outer.children[0]);
+  outer.append(header);
+  const quote = h.make('303');
+  const media = h.document.createElement('a');
+  media.href = 'https://x.com/user/status/999/photo/1';
+  outer.append(quote, media);
+  h.articles.push(outer, quote);
+  h.mutate();
+  const rows = outer.querySelectorAll('[data-x-original-save]');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0].getAttribute('data-x-original-save'), '202');
+  media.href = 'https://x.com/user/status/999';
+  header.append(media);
+  h.mutate();
+  assert.equal(outer.querySelectorAll('[data-x-original-save]').length, 0);
+});
+
+test('a quote or card alone does not identify an outer post', () => {
+  const h = buttonHarness();
+  for (const [tag, attr, value] of [['blockquote'], ['div', 'role', 'link'], ['div', 'data-testid', 'card.wrapper'], ['div', 'data-testid', 'quoteTweet'], ['div']]) {
+    const outer = h.make('202');
+    outer.children[0].remove();
+    const quote = h.document.createElement(tag);
+    if (attr) quote.setAttribute(attr, value);
+    const link = h.document.createElement('a');
+    link.href = 'https://x.com/quoted/status/303';
+    link.textContent = '2h';
+    const header = h.document.createElement('header');
+    header.append(link);
+    quote.append(header);
+    outer.append(quote);
+    h.articles.push(outer);
+    h.mutate();
+    assert.equal(outer.querySelectorAll('[data-x-original-save]').length, 0);
+  }
+  const outer = h.articles.at(-1);
+  const link = h.document.createElement('a');
+  link.href = 'https://x.com/quoted/status/404';
+  link.textContent = '2h';
+  outer.append(link);
+  h.mutate();
+  assert.equal(outer.querySelectorAll('[data-x-original-save]').length, 0);
+});
+
+test('x-web pairs a nested timestamp with the outer action analytics link', async () => {
+  const h = buttonHarness();
+  const article = h.make('202');
+  const [timeLink, actions] = article.children;
+  timeLink.children = [];
+  timeLink.textContent = '22分';
+  const metadata = h.document.createElement('div');
+  metadata.append(timeLink);
+  article.append(metadata);
+  const quote = h.make('303');
+  article.append(quote);
+  const analytics = h.document.createElement('a');
+  analytics.href = 'https://x.com/user/status/202/analytics';
+  actions.append(analytics);
+  for (const [kind, label, done] of [
+    ['like', '0件のいいね。いいねする', '1件のいいね'],
+    ['bookmark', 'ブックマーク', 'ブックマークを削除'],
+  ]) {
+    const button = article.controls[kind];
+    delete button.attributes['data-testid'];
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-pressed', 'false');
+    button.listeners.click = () => {
+      article.clicks.push(kind);
+      button.setAttribute('aria-label', done);
+      button.setAttribute('aria-pressed', 'true');
+    };
+  }
+  h.articles.push(article, quote);
+  h.mutate();
+  const row = article.querySelector('[data-x-original-save]');
+  assert.equal(row?.getAttribute('data-x-original-save'), '202');
+  row.querySelector('button').click();
+  await flush();
+  assert.deepEqual(article.clicks, ['like', 'bookmark']);
+  assert.equal(row.querySelector('button').textContent, '特別保存済み');
+  assert.deepEqual(quote.clicks, []);
+});
+
+test('x-web article data-href identifies the outer post even without an outer link', () => {
+  const h = buttonHarness();
+  const outer = h.document.createElement('div');
+  outer.setAttribute('role', 'article');
+  outer.setAttribute('data-href', '/outer/status/202');
+  const quote = h.make('303');
+  outer.append(quote);
+  const foreign = h.document.createElement('div');
+  foreign.setAttribute('role', 'article');
+  foreign.setAttribute('data-href', 'https://example.org/outer/status/202');
+  h.articles.push(outer, quote, foreign);
+  h.mutate();
+  assert.equal(outer.querySelector('[data-x-original-save]').getAttribute('data-x-original-save'), '202');
+  assert.equal(quote.querySelector('[data-x-original-save]'), null);
+  assert.equal(foreign.querySelector('[data-x-original-save]'), null);
+});
+
+test('x-web presentational article uses its outer post controls and never toggles saved or quoted controls', async () => {
+  const h = buttonHarness();
+  const outer = h.document.createElement('div');
+  outer.setAttribute('role', 'article');
+  outer.setAttribute('data-href', '/user/status/202');
+  const presentation = h.make('202');
+  presentation.setAttribute('role', 'none');
+  const quoteBoundary = h.document.createElement('div');
+  quoteBoundary.setAttribute('role', 'link');
+  const quote = h.make('303');
+  quoteBoundary.append(quote);
+  presentation.append(quoteBoundary);
+  outer.append(presentation);
+  for (const [kind, label, done] of [
+    ['like', '2466件のいいね。いいねする\n', '2467件のいいね\n'],
+    ['bookmark', 'ブックマーク', 'ブックマークを削除'],
+  ]) {
+    const button = presentation.controls[kind];
+    delete button.attributes['data-testid'];
+    button.setAttribute('aria-label', label);
+    button.setAttribute('aria-pressed', 'false');
+    button.listeners.click = () => {
+      presentation.clicks.push(kind);
+      button.setAttribute('aria-label', done);
+      button.setAttribute('aria-pressed', 'true');
+    };
+  }
+  h.articles.push(outer, presentation, quote);
+  h.mutate();
+  const row = outer.querySelector('[data-x-original-save]');
+  assert.equal(row?.getAttribute('data-x-original-save'), '202');
+  row.querySelector('button').click();
+  await flush();
+  assert.deepEqual(presentation.clicks, ['like', 'bookmark']);
+  assert.equal(row.querySelector('button').textContent, '特別保存済み');
+  row.querySelector('button').click();
+  await flush();
+  assert.deepEqual(presentation.clicks, ['like', 'bookmark']);
+  assert.deepEqual(quote.clicks, []);
+});
+
+test('x-web detail identifies the exact post by its action analytics link and handles the counted bookmark label', () => {
+  const h = buttonHarness();
+  const article = h.make('202');
+  const [permalink] = article.children;
+  permalink.children = [];
+  permalink.textContent = '0:13 · 2026年12月14日';
+  const metadata = h.document.createElement('div');
+  const time = h.document.createElement('span');
+  time.append(permalink);
+  const analytics = h.document.createElement('a');
+  analytics.href = 'https://x.com/user/status/202/analytics';
+  metadata.append(time, analytics);
+  article.append(metadata);
+  const bookmark = article.controls.bookmark;
+  delete bookmark.attributes['data-testid'];
+  bookmark.setAttribute('aria-label', '473 件のブックマーク。ブックマーク');
+  bookmark.setAttribute('aria-pressed', 'false');
+  h.articles.push(article);
+  h.context.location.href = 'https://x.com/user/status/303';
+  h.mutate();
+  assert.equal(article.querySelector('[data-x-original-save]'), null);
+  h.context.location.href = 'https://x.com/user/status/202';
+  h.mutate();
+  assert.equal(article.querySelector('[data-x-original-save]')?.getAttribute('data-x-original-save'), '202');
+  assert.equal(h.context.__xPostDom.control(article, 'bookmark'), bookmark);
+  bookmark.setAttribute('aria-label', '475件のブックマーク。ブックマークに追加済み');
+  bookmark.setAttribute('aria-pressed', 'true');
+  assert.equal(h.context.__xPostDom.control(article, 'bookmark'), undefined);
+  assert.equal(h.context.__xPostDom.control(article, 'removeBookmark'), bookmark);
+  metadata.remove();
+  article.append(time, analytics);
+  h.mutate();
+  assert.equal(article.querySelector('[data-x-original-save]'), null);
+});
+
+test('aria-pressed changes identify confirmed actions without test IDs', () => {
+  const h = buttonHarness();
+  const article = h.articles[0];
+  for (const [kind, label] of [['like', 'いいね'], ['bookmark', 'ブックマークに追加']]) {
+    const control = article.controls[kind];
+    delete control.attributes['data-testid'];
+    control.setAttribute('aria-label', label);
+    control.setAttribute('aria-pressed', 'true');
+  }
+  h.mutate([{ type: 'attributes', attributeName: 'aria-pressed', target: article.controls.like }]);
+  assert.equal(article.querySelector('[data-x-original-save]').querySelector('button').textContent, '特別保存済み');
+});
 function buttonHarness(active = true, selections = {}) {
   class Element {
     constructor(tag) { this.tag = tag; this.children = []; this.attributes = {}; this.style = {}; this.listeners = {}; this.isConnected = true; }
+    get tagName() { return this.tag.toUpperCase(); }
     get parentElement() { return this.parent; }
     get nextElementSibling() {
       const siblings = this.parent?.children ?? [];
@@ -25,7 +233,14 @@ function buttonHarness(active = true, selections = {}) {
       const attribute = selector.match(/^:has\(> \[([^\]]+)\]\)$/)?.[1];
       return this.children.some(child => child.getAttribute(attribute) !== null);
     }
-    closest(tag) { return this.tag === tag ? this : this.parent?.closest(tag) ?? null; }
+    closest(selector) {
+      const match = selector.split(',').some(raw => {
+        const part = raw.trim();
+        const attr = part.match(/^\[([^=\]]+)(?:="([^"]+)")?\]$/);
+        return attr ? (attr[2] ? this.getAttribute(attr[1]) === attr[2] : this.getAttribute(attr[1]) !== null) : this.tag === part;
+      });
+      return match ? this : this.parent?.closest(selector) ?? null;
+    }
     querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
     querySelectorAll(selector) {
       const all = this.children.flatMap(child => [child, ...child.querySelectorAll('*')]);
@@ -73,12 +288,13 @@ function buttonHarness(active = true, selections = {}) {
     setInterval: callback => { intervals.push(callback); return intervals.length; }, clearInterval() {},
     setTimeout: (callback, ms) => { const id = ++nextTimer; if (ms === 100) queueMicrotask(callback); else timeouts.set(id, callback); return id; }, clearTimeout: id => timeouts.delete(id),
   });
+  vm.runInContext(fs.readFileSync('dist/post-dom.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync('dist/post-buttons.js', 'utf8'), context);
   const runScheduled = () => {
     for (const [id, callback] of [...timeouts]) { timeouts.delete(id); callback(); }
   };
   return {
-    articles, requests, document, chrome, make, overlays, listeners, get observer() { return observer; },
+    articles, requests, document, chrome, context, make, overlays, listeners, get observer() { return observer; },
     set active(value) { active = value; }, tick: () => intervals[0](),
     mutate(records = [{ type: 'childList' }]) { observer.callback(records); runScheduled(); },
     resize() { listeners.get('resize')(); runScheduled(); },
@@ -288,7 +504,7 @@ test('folder rejection remains visible and retry never toggles the native bookma
   const row = rows(h.articles[0])[0];
   h.chrome.runtime.sendMessage = async () => ({ ok: false, error: '保存先が消失' });
   row.children[0].click(); await flush();
-  assert.match(row.children[1].textContent, /フォルダ登録.*保存先が消失/);
+  assert.match(row.children[1].textContent, /いいね・通常のブックマーク済み。フォルダ登録は未完了です。.*保存先が消失/);
   assert.equal(row.children[0].getAttribute('aria-pressed'), 'false');
   row.children[0].click(); await flush(); assert.deepEqual(h.articles[0].clicks, ['like', 'bookmark']);
 });

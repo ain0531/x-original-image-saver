@@ -21,7 +21,7 @@ test('an open side panel resolves the current window active tab for every save',
   assert.deepEqual(h.messages.map(message => message.tabId), [11, 12]);
 });
 
-function harness({ get, sendMessage } = {}) {
+function harness({ get, sendMessage, extra = {} } = {}) {
   const elements = new Map();
   const messages = [];
   const document = { getElementById: id => {
@@ -41,10 +41,56 @@ function harness({ get, sendMessage } = {}) {
       return sendMessage ? sendMessage(message) : { ok: true, removed: 1 };
     } },
   };
-  const context = vm.createContext({ document, chrome, window: { confirm: () => true }, setInterval: () => 1 });
-  vm.runInContext(fs.readFileSync('dist/sidepanel.js', 'utf8').replace(/export\s*\{\s*\};?/g, ''), context);
+  const navigator = { locks: { request: async (_name, _options, callback) => callback({}) } };
+  const context = vm.createContext({ document, chrome, navigator, window: { confirm: () => true }, setInterval: () => 1, ...extra });
+  vm.runInContext(fs.readFileSync('dist/sidepanel.js', 'utf8').replace(/^import .*;\s*$/mg, '').replace(/export\s*\{\s*\};?/g, ''), context);
   return { elements, context, chrome, messages };
 }
+
+test('the panel qualifies completion even for previously stored done jobs with exclusions', async () => {
+  const h = harness();
+  await flush();
+  h.context.renderProgress({
+    job: { status: 'done', endedBy: 'timeline-end', rounds: 2, issues: [], unavailable: [{ postId: '101', kind: 'quote', evidence: 'TweetUnavailable' }], notListed: ['未対応の投稿項目: tweet-102'] },
+    stats: { total: 2, success: 1, skipped: 1, failed: 0, pending: 0 },
+  });
+  const display = h.elements.get('status').textContent;
+  assert.match(display, /^取得できたファイルの保存処理は完了・要確認/);
+  assert.match(display, /Xが取得不能と明示 1件/);
+  assert.match(display, /今回のブックマーク一覧に存在しない・理由未確認 1件/);
+});
+
+test('the explicit manual export passes the current exact detail to snapshot export', async () => {
+  const records = [{ mediaId: 'Gphoto', postId: '101', text: '本文' }];
+  const calls = [];
+  const h = harness({ extra: {
+    captureXSourceDetail: async tab => { assert.match(tab.url, /x\.com/); return records; },
+    exportXSource: async current => { calls.push(current); return current.length; },
+  } });
+  await flush();
+  assert.equal(calls.length, 0);
+  assert.match(fs.readFileSync('sidepanel.html', 'utf8'), /人物解析用のX照合ファイルを書き出す/);
+  h.elements.get('export-x-source').click();
+  await flush();
+  assert.deepEqual(calls, [records]);
+  assert.match(h.elements.get('status').textContent, /保存しました（1件）/);
+});
+
+test('batch requires an explicit click and exports partial progress while showing the 429 and counts', async () => {
+  let exports = 0;
+  const h = harness({
+    sendMessage: async () => ({ ok: true, attempted: 2, captured: 1, unavailable: 0, remaining: 3, reason: 'rate-limit', postId: '102' }),
+    extra: { exportXSource: async () => ++exports },
+  });
+  await flush();
+  assert.match(fs.readFileSync('sidepanel.html', 'utf8'), /id="capture-x-source-batch"/);
+  assert.equal(h.messages.length, 0);
+  h.elements.get('capture-x-source-batch').click();
+  await flush();
+  assert.deepEqual(h.messages.map(message => message.type), ['CAPTURE_X_SOURCE_BATCH']);
+  assert.equal(exports, 1);
+  assert.match(h.elements.get('status').textContent, /試行 2件 \/ 取得 1件.*未処理 3件[\s\S]*429[\s\S]*保存しました（1件）/);
+});
 
 test('side panel displays messaging failures and re-enables buttons', async () => {
   const h = harness({ sendMessage: async () => { throw new Error('connection lost'); } });

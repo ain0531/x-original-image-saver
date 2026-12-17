@@ -86,7 +86,7 @@ export class MediaSearch {
       while (job.status === 'running') {
         const page = await directBookmarks.page(job.storeId!, job.scope!, job.cursor);
         job.pages++; job.posts += page.posts;
-        // Index every file on the page, so a later search for another ID needs no request.
+        // Keep the ID index, not bodies or authors, for a read-only search.
         try { await sharedHistory.rememberPosts(page.media); } catch { /* Searching continues without the index. */ }
         const hit = page.media.find(media => media.mediaId === job.query && media.postId);
         if (hit) {

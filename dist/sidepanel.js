@@ -1,3 +1,4 @@
+import { captureXSourceDetail, exportXSource } from './x-source.js';
 const LEGACY_STORAGE_KEY_SAVED_MEDIA = "savedMediaKeys";
 const versionElement = document.getElementById('version');
 if (versionElement)
@@ -19,6 +20,8 @@ function describeBulkMode() {
 }
 bulkModeInput?.addEventListener('change', describeBulkMode);
 const clearSavedHistoryButton = document.getElementById("clear-saved-history");
+const exportXSourceButton = document.getElementById('export-x-source');
+const captureXSourceButton = document.getElementById('capture-x-source-batch');
 const checkCurrentSavedListInput = document.getElementById("check-current-saved-list");
 const specifySaveLocationInput = document.getElementById('specify-save-location');
 let saveLocationSettingWrite = Promise.resolve();
@@ -150,6 +153,48 @@ bindAction(saveAllVisibleButton, async () => {
     }
     renderProgress(response);
 });
+async function withXSourceLock(action) {
+    await navigator.locks.request('x-source-snapshot', { ifAvailable: true }, async (lock) => {
+        if (!lock)
+            throw new Error('別の画面でX照合の処理を実行中です。');
+        await action();
+    });
+}
+bindAction(exportXSourceButton, () => withXSourceLock(async () => {
+    const current = await getActiveTab().then(captureXSourceDetail).catch(() => []);
+    setStatus(`X照合ファイルを保存しました（${await exportXSource(current)}件）。`);
+}));
+bindAction(captureXSourceButton, () => withXSourceLock(async () => {
+    setStatus('X投稿の本文を最大5件取得しています。');
+    const response = await chrome.runtime.sendMessage({ type: 'CAPTURE_X_SOURCE_BATCH' });
+    if (!response?.ok)
+        throw new Error(response?.error ?? 'X投稿の取得結果を確認できません。');
+    const result = response;
+    const reasons = {
+        'rate-limit': 'Xのレート制限（429）を検知しました。時間をおいてから再実行してください。',
+        login: 'Xへのログインが必要です。',
+        challenge: 'Xが認証・確認を求めています。',
+        unavailable: 'Xが投稿を表示できませんでした。削除は確認できていません。',
+        ambiguous: '投稿と画像の一致、または本文を確認できませんでした。',
+        timeout: '制限時間内に投稿の詳細を確認できませんでした。',
+        'tab-error': '取得用タブでエラーが発生しました。',
+        'storage-error': '取得結果をChromeのストレージに保存できませんでした。',
+    };
+    const lines = [
+        `試行 ${result.attempted}件 / 取得 ${result.captured}件 / 削除確認 ${result.unavailable}件 / 未処理 ${result.remaining}件`,
+        ...(result.reason ? [`投稿 ${result.postId} で停止しました。${reasons[result.reason]}`] : []),
+        ...(result.repeated ? ['同じ投稿で確認できない状態が繰り返されています。'] : []),
+    ];
+    if (!result.reason || result.captured > 0) {
+        try {
+            lines.push(`X照合ファイルを保存しました（${await exportXSource()}件）。`);
+        }
+        catch (error) {
+            lines.push(`X照合ファイルの保存を確認できませんでした。手動で再出力できます。${String(error)}`);
+        }
+    }
+    setStatus(lines.join('\n'));
+}));
 bindAction(clearSavedHistoryButton, async () => {
     const count = await getSavedMediaCount();
     const confirmed = window.confirm(`保存履歴を消去しますか？\n\n保存履歴: ${count}件\n\n重複判定に使う履歴を消去します。保存した画像ファイルは削除されません。`);
@@ -180,8 +225,30 @@ function renderProgress(response) {
         'current-post': '現在の投稿のみ', 'user-paused': '一時停止',
     };
     const stats = response.stats ?? { total: 0, skipped: 0, success: 0, failed: 0 };
-    const title = !job ? '待機中' : jobActive ? '取得・保存中' : job.status === 'done' ? (stats.canceled ? '対象範囲の処理終了（キャンセルあり）' : '対象範囲の保存完了') : '停止・要確認';
+    const coverage = job?.coverage;
+    const acquisition = coverage?.posts != null ? `先頭から末尾までに確認したブックマーク投稿: ${coverage.posts}件` :
+        coverage && (!coverage.chainIntact || !coverage.structureComplete) ? '全範囲の取得は未確認です。' : '';
+    const unavailable = (job?.unavailable ?? []).map((row) => `投稿 ${row.postId}: ${row.kind === 'quote' ? '引用元' : '投稿本体'}をXが取得不能として応答（${row.evidence}）`);
+    const notListed = job?.notListed ?? [];
+    const hasExclusions = unavailable.length > 0 || notListed.length > 0;
+    let title = '停止・要確認';
+    if (!job)
+        title = '待機中';
+    else if (jobActive)
+        title = '取得・保存中';
+    else if (job.endedBy === 'timeline-end' && hasExclusions) {
+        if (!job.issues?.length && !stats.failed && !stats.pending && !stats.canceled)
+            title = '取得できたファイルの保存処理は完了・要確認';
+    }
+    else if (job.status === 'done')
+        title = stats.canceled ? '対象範囲の処理終了（キャンセルあり）' : '対象範囲の保存完了';
     setStatus([formatStats(title, stats), job ? `経路: ${source}\n取得ページ: ${job.rounds}\n保存待ち・転送中: ${stats.pending ?? 0}\n${reasons[job.endedBy] ?? job.endedBy}` : '',
+        acquisition,
+        job?.resolvedSummary?.count ? `取得・保存を確認して解消: ${job.resolvedSummary.count}件（最終確認: ${new Date(job.resolvedSummary.evidenceAt).toLocaleString('ja-JP')}、ジョブ ${job.resolvedSummary.jobId}）` : '',
+        job?.filesPending ? `全ファイルの保存確認待ち: ${job.filesPending}件` : '',
+        unavailable.length ? [`Xが取得不能と明示 ${unavailable.length}件`, ...unavailable].join('\n') : '',
+        notListed.length ? [`今回のブックマーク一覧に存在しない・理由未確認 ${notListed.length}件`, ...notListed].join('\n') : '',
+        ...(job?.resolvedNotes ?? []),
         ...(job?.issues ?? []), ...(response.failures ?? []), response.localQueue ? `ローカル保存の予約・処理中: ${response.localQueue.pending} / 要確認: ${response.localQueue.review}（対象投稿から再試行）` : ''].filter(Boolean).join('\n'));
     if (pauseButton)
         pauseButton.disabled = !jobActive;
@@ -202,7 +269,7 @@ bindAction(resumeButton, async () => {
     renderProgress(response);
 });
 function setBusy(busy) {
-    for (const button of [saveCurrentTweetButton, saveAllVisibleButton, clearSavedHistoryButton]) {
+    for (const button of [saveCurrentTweetButton, saveAllVisibleButton, clearSavedHistoryButton, exportXSourceButton, captureXSourceButton]) {
         if (button)
             button.disabled = busy || jobActive || workerBusy;
     }
@@ -317,4 +384,3 @@ setInterval(() => { if (searchActive)
 document.getElementById('open-options')?.addEventListener('click', () => {
     void chrome.runtime.openOptionsPage().catch(error => setStatus(`オプションを開けません: ${error instanceof Error ? error.message : String(error)}`));
 });
-export {};

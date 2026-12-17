@@ -1,14 +1,33 @@
 import { Media, errorText, isMediaDownload, isXPage, mediaKey } from './media.js';
 import { sharedHistory } from './history.js';
+import { XSource } from './x-source.js';
 import { snapshot, network, domPage, assertBookmarkScope, likePost, Snapshot } from './sources.js';
 import { directBookmarks } from './direct-bookmarks.js';
 import { directAccountMedia, assertAccountMediaScope } from './direct-account-media.js';
 import { DEFAULT_OPTIONS, getOptions, downloadFileName } from './preferences.js';
+import type { BookmarkPage, UnavailableBookmark } from './bookmarks.js';
+import { bookmarkJob, issueLock, legacyIssueAudit, observeIssues, recordIssueCoverage, reconcileIssueEvidence } from './issue-evidence.js';
+import type { AuditRow } from './issue-evidence.js';
 export type Settings = { scrollRatio: number; waitMsPerRound: number; stableRoundsNeeded: number; maxRounds: number; maxElapsedMs: number };
 export type Task = { media: Media; state: 'pending' | 'starting' | 'downloading' | 'saved' | 'skipped' | 'canceled' | 'failed'; downloadId?: number; startedAt?: number; error?: string };
-export type Job = { id: string; tabId: number; url: string; scope: string; documentId: number; source: 'direct' | 'account' | 'network' | 'loaded' | 'current'; status: 'running' | 'paused' | 'done' | 'review'; cursor?: string; rounds: number; roundStart?: number; timelineEnded?: boolean; sourceDone: boolean; endedBy: string; issues: string[]; skip: boolean; settings: Settings; domCheckpoint?: string; stable: number; folder?: string; fileName?: string; postId?: string; saveAs?: boolean; background?: boolean; cookieStoreId?: string };
+export type Job = {
+  id: string; tabId: number; url: string; scope: string; documentId: number;
+  source: 'direct' | 'account' | 'network' | 'loaded' | 'current'; status: 'running' | 'paused' | 'done' | 'review';
+  cursor?: string; rounds: number; roundStart?: number; timelineEnded?: boolean; sourceDone: boolean; endedBy: string;
+  issues: string[]; skip: boolean; settings: Settings; domCheckpoint?: string; stable: number;
+  folder?: string; fileName?: string; postId?: string; saveAs?: boolean; background?: boolean; cookieStoreId?: string;
+  coverage?: { fromHead: true; chainIntact: boolean; structureComplete: boolean; posts?: number; completedAt?: number };
+  notListed?: string[]; unavailable?: UnavailableBookmark[]; resolvedNotes?: string[]; retryAt?: number;
+  recoverableCursorRepeat?: boolean;
+  issueSeenAt?: Record<string, number>; filesPending?: number;
+  resolvedSummary?: { count: number; jobId: string; evidenceAt: number };
+};
+type BookmarkCheckpoint = { previousCursor?: string; cursor?: string; postIds: string[]; unconfirmedPostIds?: string[] };
+type PageMedia = Pick<BookmarkPage, 'media' | 'issues' | 'imageSources' | 'verifiedBookmarkEntryIds' | 'verifiedQuotePostIds' | 'unavailable' | 'proofs' | 'bookmarkStructureComplete'> & Partial<Pick<BookmarkPage, 'verifiedPostIds'>>;
 const JOB_KEY = 'imageSaveJob';
 const TASK_PREFIX = 'imageSaveTask:';
+const CURSOR_REPEAT = '同じ取得位置が返されました。末尾とは判定せず停止しました。';
+const BOOKMARK_PACE_MS = 1000;
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 // Download changes wake the monitor at once; the timer remains the fallback
 // for missed events and worker restarts.
@@ -45,6 +64,7 @@ export class SaveJobs {
   readonly history = sharedHistory;
   private job?: Job;
   private tasks = new Map<string, Task>();
+  private checkpoints: BookmarkCheckpoint[] = [];
   private initialized?: Promise<void>;
   private running?: Promise<void>;
   // A wake-up kick with no running job settles at once; only a started run makes the worker busy.
@@ -63,10 +83,29 @@ export class SaveJobs {
   }
   private async init(): Promise<void> {
     if (!this.initialized) this.initialized = (async () => {
-      // Read every key only to recover an existing job; saved ID records grow without limit.
       this.job = (await chrome.storage.local.get(this.jobKey))[this.jobKey] as Job | undefined;
-      const stored = this.job ? await chrome.storage.local.get(null) : {};
+      const taskPrefix = this.job ? this.taskPrefix + this.job.id + ':' : '';
+      const pagePrefix = this.job ? this.jobKey + ':page:' + this.job.id + ':' : '';
+      const stored = !this.job ? {} : chrome.storage.local.getKeys
+        ? await chrome.storage.local.get((await chrome.storage.local.getKeys()).filter(key => key.startsWith(taskPrefix) || key.startsWith(pagePrefix)))
+        : await chrome.storage.local.get(null);
       if (this.job) for (const [key, task] of Object.entries(stored)) if (key.startsWith(this.taskPrefix + this.job.id + ':')) this.tasks.set(mediaKey((task as Task).media), task as Task);
+      if (this.job?.coverage) {
+        let previousCursor: string | undefined;
+        const observedCursors = new Set<string>();
+        for (let round = 1; round <= this.job.rounds; round++) {
+          const row = stored[this.checkpointKey(round)] as BookmarkCheckpoint | undefined;
+          if (!row || !Array.isArray(row.postIds) || row.previousCursor !== previousCursor ||
+              (!row.cursor ? round < this.job.rounds : observedCursors.has(row.cursor))) break;
+          if (row.cursor) observedCursors.add(row.cursor);
+          this.checkpoints.push(row);
+          previousCursor = row.cursor;
+        }
+        const intact = this.checkpoints.length === this.job.rounds && previousCursor === this.job.cursor &&
+          (!!this.job.cursor || this.job.rounds === 0 || this.job.timelineEnded === true);
+        if (!intact) this.job.coverage.chainIntact = false;
+        this.job.recoverableCursorRepeat = intact && (this.job.recoverableCursorRepeat || this.job.endedBy === CURSOR_REPEAT);
+      }
       // Release cancellations left as failures by older versions without touching saved history.
       if (this.job?.source === 'current') {
         let changed = false;
@@ -81,13 +120,17 @@ export class SaveJobs {
     })().catch(error => { this.initialized = undefined; throw error; });
     await this.initialized;
   }
-  private persist(): Promise<void> {
-    const write = this.writes.then(() => chrome.storage.local.set({ [this.jobKey]: this.job }));
+  private persist(extra: Record<string, unknown> = {}): Promise<void> {
+    const job = structuredClone(this.job);
+    const write = this.writes.then(() => chrome.storage.local.set({ ...extra, [this.jobKey]: job }));
     this.writes = write.catch(() => {});
     return write;
   }
   private key(id: string): string { return this.taskPrefix + this.job!.id + ':' + id; }
-  storageKeys(): string[] { return this.job ? [this.jobKey, ...[...this.tasks.keys()].map(id => this.key(id))] : [this.jobKey]; }
+  private checkpointKey(round: number): string { return `${this.jobKey}:page:${this.job!.id}:${round}`; }
+  storageKeys(): string[] {
+    return [this.jobKey, ...[...this.tasks.keys()].map(id => this.key(id)), ...this.checkpoints.map((_, i) => this.checkpointKey(i + 1))];
+  }
   async finish(): Promise<any> { this.kick(); await this.running; return this.status(); }
   // Queue snapshots are captured at acceptance, so transfers never need the article again.
   async captured(id: string, tabId: number, postId: string, snap: Awaited<ReturnType<typeof snapshot>>, preferences: Awaited<ReturnType<typeof getOptions>>): Promise<void> {
@@ -105,6 +148,49 @@ export class SaveJobs {
   }
   private async taskWrite(task: Task): Promise<void> { await chrome.storage.local.set({ [this.key(mediaKey(task.media))]: task }); }
   async status(): Promise<any> {
+    const result = this.control.then(async () => {
+      await this.init();
+      if (this.running && !this.started && this.job?.status !== 'running') await this.running;
+      if (!this.running) await this.reconcile().catch(() => {});
+      return this.readStatus();
+    });
+    this.control = result.catch(() => {});
+    return result;
+  }
+  private async reconcile(): Promise<void> {
+    const activeJob = this.job;
+    if (!bookmarkJob(activeJob) || (!activeJob.issues.length && !activeJob.resolvedSummary?.count && !activeJob.notListed?.length)) return;
+    await issueLock(activeJob.scope, async () => {
+      const job = (await chrome.storage.local.get(this.jobKey))[this.jobKey] as Job | undefined;
+      if (!bookmarkJob(job) || job.id !== activeJob.id || job.scope !== activeJob.scope) return;
+      const legacy = this.jobKey === JOB_KEY ? await legacyIssueAudit(job) : undefined;
+      const key = 'imageSaveResolvedLog:' + job.id;
+      const previous = ((await chrome.storage.local.get(key))[key] ?? []) as AuditRow[];
+      const { next, audit } = await reconcileIssueEvidence(legacy?.next ?? job, this.tasks, previous);
+      const syncIssues = () => {
+        activeJob.issues = next.issues;
+        activeJob.issueSeenAt = next.issueSeenAt;
+        activeJob.filesPending = next.filesPending;
+        activeJob.notListed = next.notListed;
+        activeJob.resolvedNotes = next.resolvedNotes;
+        activeJob.resolvedSummary = next.resolvedSummary;
+      };
+      if (legacy) audit.unshift(...legacy.audit);
+      if (!legacy && !audit.length && next.filesPending === job.filesPending && next.issues.length === job.issues.length) {
+        syncIssues();
+        return;
+      }
+      const resolved = audit.filter(row => row.kind === 'entry' || row.kind === 'quote');
+      const last = resolved[resolved.length - 1];
+      if (resolved.length) next.resolvedSummary = { count: (job.resolvedSummary?.count ?? 0) + resolved.length,
+        jobId: last.jobId, evidenceAt: last.evidenceAt };
+      await chrome.storage.local.set({ [this.jobKey]: next, [key]: [...previous, ...audit],
+        ...(legacy ? { [legacy.marker]: { removed: legacy.audit.filter(row => row.kind === 'entry' || row.kind === 'quote').length,
+          moved: legacy.audit.filter(row => row.kind === 'note' || row.kind === 'not-listed').length } } : {}) });
+      syncIssues();
+    });
+  }
+  private async readStatus(): Promise<any> {
     await this.init();
     const stats = { total: this.tasks.size, success: 0, skipped: 0, canceled: 0, failed: 0, pending: 0 };
     const failures: string[] = [];
@@ -126,9 +212,10 @@ export class SaveJobs {
   private async perform(message: any): Promise<any> {
     await this.init();
     if (this.running && !this.started) await this.running;
+    if (!this.running) await this.reconcile().catch(() => {});
     if (message.type === 'PAUSE_SAVE') {
       if (this.job?.status === 'running') { this.job.status = 'paused'; this.job.endedBy = 'user-paused'; await this.persist(); }
-      return this.status();
+      return this.readStatus();
     }
     if (message.type === 'RESUME_SAVE') {
       if (!this.job) throw new Error('再開できる処理がありません。');
@@ -136,6 +223,7 @@ export class SaveJobs {
       const paginated = ['network', 'direct', 'account'].includes(this.job.source);
       const timelineEnded = this.job.timelineEnded === true || this.job.endedBy === 'timeline-end';
       if (paginated && !timelineEnded && this.job.rounds > 0 && !this.job.cursor) throw new Error('続きの取得位置が保存されていません。先頭からの自動再取得を停止しました。「まとめて保存」で新しく開始してください。');
+      if (this.job.retryAt && Date.now() < this.job.retryAt) throw new Error(this.job.endedBy);
       this.job.skip = true;
       if (this.job.source === 'direct') await directBookmarks.check(this.job.cookieStoreId!, this.job.scope);
       else if (this.job.source === 'account') await directAccountMedia.check(this.job.cookieStoreId!, this.job.scope);
@@ -146,12 +234,19 @@ export class SaveJobs {
         if (this.job.source !== 'current') assertBookmarkScope(snap.pageUrl, snap.scope);
         if (snap.scope !== this.job.scope) throw new Error('ページ・選択タブ・アカウントが変わりました。元の対象に戻してください。');
       }
-      for (const task of this.tasks.values()) if (task.state === 'failed') { task.state = task.downloadId ? 'downloading' : 'pending'; task.error = undefined; await this.taskWrite(task); }
+      if (message.retryFailed !== false) {
+        for (const task of this.tasks.values()) if (task.state === 'failed') {
+          task.state = task.downloadId ? 'downloading' : 'pending';
+          task.error = undefined;
+          await this.taskWrite(task);
+        }
+      }
       if (paginated) this.job.sourceDone = timelineEnded;
+      this.job.retryAt = undefined;
       this.job.roundStart = this.job.rounds; this.job.status = 'running';
       this.job.endedBy = timelineEnded ? 'timeline-end' : '';
       await this.persist();
-      this.kick(); return this.status();
+      this.kick(); return this.readStatus();
     }
     if (message.type === 'CLEAR_SAVED_HISTORY') {
       if (this.running || this.job?.status === 'running') throw new Error('保存を停止してから履歴を消去してください。');
@@ -183,29 +278,50 @@ export class SaveJobs {
       catch (error) { likeIssue = `いいね: ${errorText(error)}`; }
     }
     const stored = await chrome.storage.local.get(null);
-    const oldKeys = Object.keys(stored).filter(key => key.startsWith(this.taskPrefix));
+    const previous = this.job?.scope === snap.scope ? this.job : undefined;
+    const bookmark = !current && !accountMode;
     const job: Job = { id: String(Date.now()) + '-' + Math.random().toString(36).slice(2), tabId, url: snap.pageUrl, scope: snap.scope, documentId: snap.documentId, background: !current, cookieStoreId: target?.storeId,
       source: current ? 'current' : accountMode ? 'account' : 'direct', status: 'running', rounds: 0, sourceDone: false, endedBy: '', issues: this.job?.scope === snap.scope && (!current || this.job.postId === selectedPost) ? this.job.issues.filter(issue => !issue.startsWith('ブックマークの通信')) : [], skip: true, settings: settings(message.scrollSettings ?? { maxRounds: preferences.maxPages, maxElapsedMs: preferences.maxSeconds * 1000 }), stable: 0, folder: preferences.folder, fileName: preferences.fileName, saveAs: current && message.saveAs === true, postId: selectedPost };
-    // Save the new job and carried queue before removing the old queue.
+    if (bookmark) {
+      job.coverage = { fromHead: true, chainIntact: true, structureComplete: true };
+      job.issues = [...new Set([...job.issues, ...(previous?.notListed ?? [])])];
+      job.resolvedNotes = previous?.resolvedNotes;
+      job.issueSeenAt = previous?.issueSeenAt;
+      job.resolvedSummary = previous?.resolvedSummary;
+    }
+    // Save the new job, archive and carried queue before removing the old queue.
     const carried: Record<string, unknown> = { [this.jobKey]: job };
+    const archiveKey = this.jobKey + 'Archive';
+    let archiveId = (stored[archiveKey] as { job?: Job } | undefined)?.job?.id;
+    if (bookmark && previous && (previous.issues.length || previous.notListed?.length || previous.unavailable?.length || previous.resolvedNotes?.length)) {
+      const taskStates: Record<string, number> = {};
+      for (const task of this.tasks.values()) taskStates[task.state] = (taskStates[task.state] ?? 0) + 1;
+      carried[archiveKey] = { job: previous, taskStates, archivedAt: Date.now() };
+      archiveId = previous.id;
+    }
+    const pagePrefix = this.jobKey + ':page:';
+    const oldKeys = Object.keys(stored).filter(key => (key.startsWith(this.taskPrefix) || key.startsWith(pagePrefix)) &&
+      !(archiveId && (key.startsWith(this.taskPrefix + archiveId + ':') || key.startsWith(pagePrefix + archiveId + ':'))));
     for (const task of pending) carried[this.taskPrefix + job.id + ':' + mediaKey(task.media)] = { ...task, state: task.state === 'failed' ? (task.downloadId ? 'downloading' : 'pending') : task.state, error: undefined };
     await chrome.storage.local.set(carried);
-    this.job = job; this.tasks = new Map(pending.map(task => [mediaKey(task.media), carried[this.taskPrefix + job.id + ':' + mediaKey(task.media)] as Task]));
+    this.job = job; this.checkpoints = []; this.tasks = new Map(pending.map(task => [mediaKey(task.media), carried[this.taskPrefix + job.id + ':' + mediaKey(task.media)] as Task]));
     if (oldKeys.length) await chrome.storage.local.remove(oldKeys);
     // Native bookmark responses are authoritative; do not mix visible recommendations in.
     if (current) await this.enqueue(domPage(snap));
     if (likeIssue) job.issues.push(likeIssue);
     if (current) { job.sourceDone = !snap.loading && !snap.issues.length; job.endedBy = 'current-post'; await this.persist(); }
     else if (job.source === 'loaded') { job.sourceDone = !snap.loading && !snap.issues.length; job.endedBy = 'loaded-only'; job.issues.push('ブックマークの通信を確認できないため、読み込み済みの画像のみが対象です。拡張機能を再読み込みし、Xのブックマーク画面も再読み込みして再試行してください。自動スクロールは行いません。'); await this.persist(); }
-    this.kick(); return this.status();
+    await this.reconcile().catch(() => {});
+    this.kick(); return this.readStatus();
   }
-  private async enqueue(page: { media: Media[]; issues: string[]; verifiedPostIds?: string[] }): Promise<void> {
+  private async enqueue(page: PageMedia): Promise<void> {
     // A current-post snapshot lists files without their post; the selected post carries them.
     const postId = this.job!.source === 'current' ? this.job!.postId : undefined;
-    const additions = page.media.filter(media => !this.tasks.has(mediaKey(media))).map(media => media.postId || !postId ? media : { ...media, postId });
+    const additions = page.media.filter(media => !this.tasks.has(mediaKey(media)))
+      .map(media => media.postId || !postId || (!media.kind && page.imageSources) ? media : { ...media, postId });
     const confirmed = this.job!.skip ? await this.history.confirmedMany(additions) : new Map();
     // Index each file's post for search; older saved records gain it here too.
-    try { await this.history.rememberPosts(additions); } catch { /* Search falls back to bookmarks. */ }
+    try { await this.history.rememberPosts(additions, page.imageSources); } catch { /* Search falls back to bookmarks. */ }
     const rows: Record<string, Task> = {};
     for (const media of additions) {
       const task: Task = { media, state: confirmed.get(mediaKey(media)) != null ? 'skipped' : 'pending' };
@@ -214,9 +330,42 @@ export class SaveJobs {
     if (Object.keys(rows).length) await chrome.storage.local.set(rows);
     for (const task of Object.values(rows)) this.tasks.set(mediaKey(task.media), task);
     if (Object.keys(rows).length) this.signal();
-    this.job!.issues = this.job!.issues.filter(issue => !(page.verifiedPostIds ?? []).some(id => issue.startsWith(`投稿 ${id}:`) && /全画像|読み込まれていない画像|非表示の画像|動画の全データ/.test(issue)));
+    if (bookmarkJob(this.job)) {
+      for (const issue of page.issues) if (!this.job.issues.includes(issue)) this.job.issues.push(issue);
+      await observeIssues(this.job, page, this.taskPrefix);
+    }
+    const resolved = new Set(bookmarkJob(this.job) ? [] : [
+      ...(page.verifiedBookmarkEntryIds ?? []).map(id => `未対応の投稿項目: ${id}`),
+      ...(page.verifiedQuotePostIds ?? []).map(id => `投稿 ${id}: 引用投稿の画像を確認できません。`),
+    ]);
+    for (const item of bookmarkJob(this.job) ? [] : page.unavailable ?? []) {
+      resolved.add(item.kind === 'post' ? `未対応の投稿項目: tweet-${item.postId}` : `投稿 ${item.postId}: 引用投稿の画像を確認できません。`);
+      if (item.kind === 'post') resolved.add(`投稿 ${item.postId}: 非公開・削除・取得不能のため画像の有無を確認できません。`);
+    }
+    if (page.unavailable?.length || this.job!.unavailable?.length) {
+      const unavailable = new Map<string, UnavailableBookmark>();
+      for (const item of this.job!.unavailable ?? []) {
+        const recovered = item.kind === 'post' ? page.verifiedBookmarkEntryIds?.includes('tweet-' + item.postId) : page.verifiedQuotePostIds?.includes(item.postId);
+        if (!recovered) unavailable.set(item.kind + item.postId, item);
+      }
+      for (const item of page.unavailable ?? []) unavailable.set(item.kind + item.postId, item);
+      this.job!.unavailable = [...unavailable.values()];
+    }
+    const completePostIds = new Set(page.verifiedPostIds);
+    if (!bookmarkJob(this.job)) this.job!.issues = this.job!.issues.filter(issue => {
+      if (resolved.has(issue)) return false;
+      const [, postId, description] = issue.match(/^投稿 (\d+): (.*)$/) ?? [];
+      return !completePostIds.has(postId) || !/全画像|読み込まれていない画像|非表示の画像|動画の全データ|投稿データが欠落|非公開・削除・取得不能/.test(description);
+    });
     for (const issue of page.issues) if (!this.job!.issues.includes(issue)) this.job!.issues.push(issue);
     await this.persist();
+  }
+  private finishCoverage(job: Job): void {
+    if (!job.coverage?.chainIntact || !job.coverage.structureComplete) return;
+    const seen = new Set(this.checkpoints.flatMap(page => page.postIds));
+    job.coverage.posts = seen.size;
+    job.coverage.completedAt = Date.now();
+    job.notListed ??= [];
   }
   kick(): void {
     if (this.running) return;
@@ -244,30 +393,58 @@ export class SaveJobs {
         finally { active.delete(mediaKey(task.media)); this.signal(); }
       }
     })());
-    const startedAt = Date.now();
+    const startedAt = performance.now();
+    let pacingMs = 0;
     // Keep the cumulative page count, with a durable allowance for this run.
     const roundStart = job.roundStart ?? 0;
     let sourceError: unknown;
     try {
       while (job.status === 'running' && !job.sourceDone) {
-        if (job.rounds - roundStart >= job.settings.maxRounds || Date.now() - startedAt >= job.settings.maxElapsedMs) {
+        if (job.rounds - roundStart >= job.settings.maxRounds || performance.now() - startedAt - pacingMs >= job.settings.maxElapsedMs) {
           job.sourceDone = true; job.endedBy = job.rounds - roundStart >= job.settings.maxRounds ? 'max-rounds' : 'max-time'; await this.persist(); break;
         }
         // Bound the durable queue as well as the transfer concurrency.
         if ([...this.tasks.values()].filter(t => ['pending', 'starting', 'downloading'].includes(t.state)).length > 48) { await this.nap(100); continue; }
         if (job.source === 'network' || job.source === 'direct' || job.source === 'account') {
-          const page = job.source === 'account' ? await directAccountMedia.page(job.cookieStoreId!, job.scope, job.cursor) : job.source === 'direct' ? await directBookmarks.page(job.cookieStoreId!, job.scope, job.cursor) : await (async () => {
+          if (job.source !== 'account' && job.rounds > roundStart) {
+            const waitStarted = performance.now();
+            await delay(BOOKMARK_PACE_MS);
+            pacingMs += performance.now() - waitStarted;
+          }
+          if (job.status !== 'running') break;
+          const page = job.source === 'account' ? await directAccountMedia.page(job.cookieStoreId!, job.scope, job.cursor) : job.source === 'direct' ? await directBookmarks.page(job.cookieStoreId!, job.scope, job.cursor, job.tabId) : await (async () => {
             const result = await network(job.tabId, 'page', job.cursor, job.scope);
             if (!result.available || !result.page) throw new Error('ブックマークの通信を確認できません。対象ページを再読み込みして再開してください。');
             return result.page;
           })();
+          if (job.status !== 'running') break;
           await this.enqueue(page); // Durable image queue first, cursor second.
-          if (page.cursor && page.cursor === job.cursor) throw new Error('同じ取得位置が返されました。末尾とは判定せず停止しました。');
+          if (job.status !== 'running') break;
+          if (page.cursor && (page.cursor === job.cursor || this.checkpoints.some(row => row.cursor === page.cursor))) {
+            if (job.coverage) {
+              job.recoverableCursorRepeat ||= job.coverage.chainIntact;
+              job.coverage.chainIntact = false;
+            }
+            throw new Error(CURSOR_REPEAT);
+          }
           // An incomplete response must not erase the position used to retry it.
           if (!page.ended && !page.cursor) throw new Error('次の取得位置が不明です。取得位置と未処理画像を保持して停止しました。');
+          const before = { cursor: job.cursor, rounds: job.rounds, timelineEnded: job.timelineEnded, sourceDone: job.sourceDone,
+            endedBy: job.endedBy, coverage: job.coverage && { ...job.coverage }, recoverableCursorRepeat: job.recoverableCursorRepeat,
+            issues: job.issues, notListed: job.notListed, resolvedNotes: job.resolvedNotes };
+          const row = job.coverage && { previousCursor: job.cursor, cursor: page.cursor, postIds: page.seenBookmarkPostIds ?? [],
+            ...(page.unconfirmedBookmarkPostIds?.length ? { unconfirmedPostIds: page.unconfirmedBookmarkPostIds } : {}) };
+          if (job.coverage && !page.bookmarkStructureComplete) job.coverage.structureComplete = false;
+          if (job.coverage && page.xWebCursorEnd && job.recoverableCursorRepeat) job.coverage.chainIntact = true;
+          job.recoverableCursorRepeat = undefined;
           job.cursor = page.cursor; job.rounds++;
-          if (page.ended) { job.timelineEnded = true; job.sourceDone = true; job.endedBy = 'timeline-end'; }
-          await this.persist();
+          if (row) this.checkpoints.push(row);
+          if (page.ended) {
+            job.timelineEnded = true; job.sourceDone = true; job.endedBy = 'timeline-end';
+            this.finishCoverage(job);
+          }
+          try { await this.persist(row ? { [this.checkpointKey(job.rounds)]: row } : {}); }
+          catch (error) { if (row) this.checkpoints.pop(); Object.assign(job, before); throw error; }
         } else {
           const started = Date.now();
           let missing = job.issues.filter(issue => issue.includes('読み込まれていない画像') || issue.includes('非表示の画像'));
@@ -286,12 +463,22 @@ export class SaveJobs {
           await this.persist();
         }
       }
-    } catch (error) { sourceError = error; job.sourceDone = true; job.endedBy = errorText(error); }
+    } catch (error) {
+      sourceError = error; job.sourceDone = true; job.endedBy = errorText(error);
+      if (error instanceof Error && 'retryAt' in error && typeof error.retryAt === 'number') job.retryAt = error.retryAt;
+    }
     finally { collecting = false; this.signal(); }
     await Promise.all(workers);
+    if (bookmarkJob(job) && job.timelineEnded && job.coverage?.chainIntact && job.coverage.structureComplete) {
+      await recordIssueCoverage(job, this.jobKey, new Set(this.checkpoints.flatMap(page => [...page.postIds, ...(page.unconfirmedPostIds ?? [])])));
+    }
+    if (!sourceError && job.status === 'running') await this.reconcile();
     if (sourceError) { job.status = 'paused'; }
     else if (job.status === 'running') {
-      job.status = job.endedBy === 'timeline-end' || job.source === 'current' ? (job.issues.length || [...this.tasks.values()].some(t => t.state === 'failed') ? 'review' : 'done') : 'review';
+      const incomplete = job.issues.length || job.unavailable?.length || job.notListed?.length ||
+        (job.coverage && (!job.coverage.chainIntact || !job.coverage.structureComplete)) ||
+        [...this.tasks.values()].some(t => t.state === 'failed' || (job.source !== 'current' && t.state === 'canceled'));
+      job.status = (job.endedBy === 'timeline-end' || job.source === 'current') && !incomplete ? 'done' : 'review';
     }
     await this.persist();
   }
