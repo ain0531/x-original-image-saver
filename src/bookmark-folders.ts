@@ -1,9 +1,13 @@
 import { directBookmarks } from './direct-bookmarks.js';
-import { graphqlOperation, graphqlUrls, isLoginUrl } from './x-client.js';
+import { graphqlOperation, graphqlUrls } from './x-client.js';
 
 export type BookmarkFolder = { id: string; name: string };
 export const BOOKMARK_FOLDER_KEY = 'specialSaveBookmarkFolders';
 type Selection = { id: string; name: string };
+const folderTimeout = 'Xのフォルダ操作が時間切れになりました。Xで状態を確認して再試行してください。';
+function checkDeadline(deadline: number): void {
+  if (Date.now() >= deadline) throw new Error(folderTimeout);
+}
 export class BookmarkFolders {
   private captures: Promise<void> = Promise.resolve();
   // X rejects overlapping folder requests, so consecutive special saves (and
@@ -28,10 +32,11 @@ export class BookmarkFolders {
       }).catch(() => {});
     }, { urls: graphqlUrls }, ['requestHeaders']);
   }
-  private async nativeHeaders(identity: { storeId: string; scope: string; csrf: string }): Promise<Record<string, string>> {
+  private async nativeHeaders(identity: { storeId: string; scope: string; csrf: string }, deadline: number): Promise<Record<string, string>> {
     const current = async () => {
       await this.captures;
       await directBookmarks.check(identity.storeId, identity.scope);
+      checkDeadline(deadline);
       const saved = this.authentication.get(identity.scope);
       return saved && Date.now() - saved.at < 300000 && saved.headers['x-csrf-token'] === identity.csrf ? saved.headers : undefined;
     };
@@ -40,19 +45,40 @@ export class BookmarkFolders {
     // A short native page load establishes the client's real authentication
     // without requiring the user to open a folder picker or replay a request.
     const tab = await chrome.tabs.create({ url: 'https://x.com/home', active: false });
-    try {
-      for (let attempt = 0; attempt < 100; attempt++) {
+    const stopAt = Math.min(Date.now() + 10000, deadline);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const captureTimeout = () => new Error('X標準通信の認証情報を自動取得できませんでした。フォルダ通信は開始していません。');
+    const poll = async () => {
+      while (Date.now() < stopAt) {
         const observed = await current();
-        if (observed) return observed;
+        if (observed && Date.now() < stopAt) return observed;
         await new Promise<void>(resolve => setTimeout(resolve, 100));
       }
-      throw new Error('X標準通信の認証情報を自動取得できませんでした。フォルダ通信は開始していません。');
-    } finally { if (tab.id !== undefined) await chrome.tabs.remove(tab.id).catch(() => {}); }
+      throw captureTimeout();
+    };
+    try {
+      return await Promise.race([
+        poll(),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(captureTimeout()), Math.max(0, stopAt - Date.now()));
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+      if (tab.id !== undefined) await chrome.tabs.remove(tab.id).catch(() => {});
+    }
   }
-  private serial<T>(task: () => Promise<T>): Promise<T> {
-    const result = this.queue.then(task);
-    this.queue = result.catch(() => {});
-    return result;
+  private serial<T>(task: (deadline: number) => Promise<T>): Promise<T> {
+    const duration = 60000;
+    const deadline = Date.now() + duration;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = this.queue.then(() => { checkDeadline(deadline); return task(deadline); });
+    const bounded = Promise.race([
+      result,
+      new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(folderTimeout)), duration); }),
+    ]).finally(() => clearTimeout(timer));
+    this.queue = bounded.catch(() => {});
+    return bounded;
   }
   async clear() { await chrome.storage.local.remove(BOOKMARK_FOLDER_KEY); return {}; }
   private async settingsAccount(tabId: number, identity: { storeId: string; scope: string }): Promise<string> {
@@ -72,7 +98,7 @@ export class BookmarkFolders {
     }
     return selected;
   }
-  private async run(tabId: number, operation: 'list' | 'add', identity: { storeId: string; scope: string; csrf: string }, folderId?: string, postId?: string): Promise<any> {
+  private async run(tabId: number, operation: 'list' | 'add', identity: { storeId: string; scope: string; csrf: string }, deadline: number, folderId?: string, postId?: string): Promise<any> {
     await directBookmarks.check((await directBookmarks.login(tabId)).storeId, identity.scope);
     const cacheKey = 'bookmarkFolderTemplates:' + identity.scope;
     const cached = (await chrome.storage.session.get(cacheKey))[cacheKey] as { at: number; templates: unknown } | undefined;
@@ -80,88 +106,58 @@ export class BookmarkFolders {
     const templates = JSON.parse(JSON.stringify(cached && Date.now() - cached.at < 3600000 ? cached.templates ?? {} : {}));
     const account = await this.settingsAccount(tabId, identity);
     const expectedUserId = /^x-bookmark-account:[^:]+:(\d+)$/.exec(account)?.[1] ?? '';
-    const nativeHeaders = await this.nativeHeaders(identity);
+    checkDeadline(deadline);
+    const nativeHeaders = await this.nativeHeaders(identity, deadline);
     const apiCsrf = await directBookmarks.routeIdentity(identity, 'https://api.x.com/').then(value => value.csrf, () => '');
     // Install lazily too: pages that were already open when the extension updated
     // need no manual visit to X's folder picker. The reader is versioned/idempotent.
-    await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['dist/post-dom.js', 'dist/bookmark-folder-reader.js'] });
+    checkDeadline(deadline);
+    await chrome.scripting.executeScript({ target: { tabId }, world: 'MAIN', files: ['dist/bookmark-folder-reader.js'] });
+    checkDeadline(deadline);
     const results = await chrome.scripting.executeScript({
       target: { tabId }, world: 'MAIN',
-      func: async (operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf) => {
+      func: async (operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf, deadline) => {
         const reader = (window as any).__xOriginalBookmarkFolders;
         if (!reader) throw new Error('Xのフォルダ取得処理を開始できませんでした。再試行してください。');
-        return reader(operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf);
-      }, args: [operation, identity.csrf, folderId ?? '', postId ?? '', templates, expectedUserId, nativeHeaders, apiCsrf],
+        return reader(operation, csrf, folderId, postId, templates, expectedUserId, nativeHeaders, apiCsrf, deadline);
+      }, args: [operation, identity.csrf, folderId ?? '', postId ?? '', templates, expectedUserId, nativeHeaders, apiCsrf, deadline],
     });
     const current = await directBookmarks.login(tabId);
+    checkDeadline(deadline);
     if (current.scope !== identity.scope) throw new Error('処理中にXのアカウントが変わりました。再読み込みしてください。');
     const result = results[0]?.result;
     if (!result?.ok) throw new Error(result?.error ?? 'Xのフォルダ操作の応答を確認できません。');
     if (result.templates) await chrome.storage.session.set({ [cacheKey]: { at: Date.now(), templates: result.templates } });
     return result;
   }
-  list(tabId: number) { return this.serial(() => this.listNow(tabId)); }
-  select(tabId: number, expectedAccount: string, folderId: string) { return this.serial(() => this.selectNow(tabId, expectedAccount, folderId)); }
-  add(tabId: number, postId: string) { return this.serial(() => this.addNow(tabId, postId)); }
-  bookmark(tabId: number, postId: string) {
-    return this.serial(async () => {
-      const identity = await directBookmarks.login(tabId);
-      const source = await chrome.tabs.get(tabId);
-      const detail = await chrome.tabs.create({ windowId: source.windowId, url: `https://x.com/i/web/status/${postId}`, active: false });
-      if (detail.id === undefined) throw new Error('Xの投稿詳細を開けませんでした。');
-      try {
-        for (let attempt = 0; attempt < 60; attempt++) {
-          const tab = await chrome.tabs.get(detail.id);
-          if (isLoginUrl(tab.url ?? '')) throw new Error('Xにログインしてから再試行してください。');
-          const url = tab.url && new URL(tab.url);
-          if (url && url.origin === 'https://x.com' && url.pathname.match(/\/status\/(\d+)\/?$/)?.[1] === postId) {
-            const current = await directBookmarks.login(detail.id);
-            if (current.scope !== identity.scope || current.csrf !== identity.csrf) throw new Error('Xのアカウントが変わりました。再度お試しください。');
-            const [injected] = await chrome.scripting.executeScript({
-              target: { tabId: detail.id }, world: 'MAIN',
-              func: (id, csrf) => {
-                const save = (window as any).__xOriginalBookmarkOnDetail;
-                return typeof save === 'function' ? save(id, csrf) as Promise<{ ok: boolean; error?: string }> : null;
-              }, args: [postId, identity.csrf],
-            });
-            if (injected?.result) {
-              if (!injected.result.ok) throw new Error(injected.result.error ?? '投稿詳細からのブックマーク追加を確認できません。');
-              await directBookmarks.check(identity.storeId, identity.scope);
-              return { verified: true };
-            }
-          }
-          await new Promise<void>(resolve => setTimeout(resolve, 250));
-        }
-        throw new Error('Xの投稿詳細を読み込めませんでした。投稿を開けるか確認してください。');
-      } finally {
-        await chrome.tabs.remove(detail.id).catch(() => {});
-      }
-    });
-  }
-  private async listNow(tabId: number) {
+  list(tabId: number) { return this.serial(deadline => this.listNow(tabId, deadline)); }
+  select(tabId: number, expectedAccount: string, folderId: string) { return this.serial(deadline => this.selectNow(tabId, expectedAccount, folderId, deadline)); }
+  add(tabId: number, postId: string) { return this.serial(deadline => this.addNow(tabId, postId, deadline)); }
+  private async listNow(tabId: number, deadline: number) {
     const identity = await directBookmarks.login(tabId);
     const account = await this.settingsAccount(tabId, identity);
-    const result = await this.run(tabId, 'list', identity);
+    const result = await this.run(tabId, 'list', identity, deadline);
     return { folders: result.folders as BookmarkFolder[], account, selected: await this.selection(account, identity.scope) };
   }
-  private async selectNow(tabId: number, expectedAccount: string, folderId: string) {
-    const current = await this.listNow(tabId);
+  private async selectNow(tabId: number, expectedAccount: string, folderId: string, deadline: number) {
+    const current = await this.listNow(tabId, deadline);
     if (current.account !== expectedAccount) throw new Error('Xのアカウントが変わりました。一覧を読み込み直してください。');
     const folder = current.folders.find(folder => folder.id === folderId);
     if (folderId && !folder) throw new Error('指定されたフォルダは存在しません。一覧を更新してください。');
     const stored = ((await chrome.storage.local.get(BOOKMARK_FOLDER_KEY))[BOOKMARK_FOLDER_KEY] ?? {}) as Record<string, Selection>;
+    checkDeadline(deadline);
     if (folder) stored[current.account] = folder; else delete stored[current.account];
     await chrome.storage.local.set({ [BOOKMARK_FOLDER_KEY]: stored });
     return { selected: folder };
   }
-  private async addNow(tabId: number, postId: string) {
+  private async addNow(tabId: number, postId: string, deadline: number) {
     const identity = await directBookmarks.login(tabId);
     const account = await this.settingsAccount(tabId, identity);
     const selected = await this.selection(account, identity.scope);
     if (!selected) return { configured: false };
     // The destination was validated when selected. The reader verifies the exact
     // folder and post after registration, without depending on an unfiltered list.
-    const result = await this.run(tabId, 'add', identity, selected.id, postId);
+    const result = await this.run(tabId, 'add', identity, deadline, selected.id, postId);
     if (result.verified !== true) throw new Error('指定フォルダ内への保存を確認できません。再試行してください。');
     const folder = typeof result.folderName === 'string' ? { ...selected, name: result.folderName } : selected;
     return { configured: true, folder };

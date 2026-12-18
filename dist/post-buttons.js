@@ -13,6 +13,7 @@
     const busy = new Set();
     const specialStatus = new Map();
     const confirmedBookmarks = new WeakMap();
+    let sharing = false;
     const localBusy = new WeakSet();
     const folderKey = 'specialSaveBookmarkFolders';
     let folderConfigured = false;
@@ -99,23 +100,125 @@
     function clickable(node) {
         return !!node && node.getAttribute('aria-disabled') !== 'true' && !node.disabled;
     }
-    async function activateControl(article, id, off, on, label, account) {
+    function requireArticle(id, article, account) {
         const live = currentArticle(id, article);
         if (!enabled() || !live || accountKey() !== account)
             throw new Error('投稿・アカウントが変わりました。再度お試しください。');
+        return live;
+    }
+    const openMenus = () => Array.from(document.querySelectorAll('[role="menu"]')).filter(menu => !menu.closest('[hidden], [aria-hidden="true"], [inert]'));
+    const bookmarkMenuActions = new Map([
+        ['Bookmark', 'add'], ['Add to Bookmarks', 'add'], ['ブックマーク', 'add'], ['ブックマークに追加', 'add'],
+        ['Remove Bookmark', 'saved'], ['Remove from Bookmarks', 'saved'], ['ブックマークから削除', 'saved'], ['ブックマークを削除', 'saved'],
+    ]);
+    const menuAction = (item) => bookmarkMenuActions.get((item.innerText ?? item.textContent ?? '').trim());
+    async function withShareMenu(article, id, account, interrupted, act) {
+        const share = control(article, 'share');
+        if (!clickable(share))
+            throw unavailable('ブックマーク・共有');
+        const previous = new Set(document.querySelectorAll('[role="menu"]'));
+        if (openMenus().length)
+            throw new Error('開いているメニューを閉じてから再試行してください。');
+        let opened;
+        try {
+            share.click();
+            // React can commit the menu after the click handler returns. An
+            // unlinked popup that appears later cannot safely be attributed to it.
+            await Promise.resolve();
+            for (let attempt = 0; attempt < 15; attempt++) {
+                if (interrupted() || requireArticle(id, article, account) !== article || control(article, 'share') !== share)
+                    break;
+                const menus = openMenus();
+                const menuId = share.getAttribute('aria-controls');
+                if (menus.length > 1 || opened && menus[0] !== opened)
+                    break;
+                const menu = menus[0];
+                const linked = menuId ? menu?.id === menuId : share.getAttribute('aria-expanded') === 'true';
+                if (menu && !previous.has(menu) && (linked || !menuId && (attempt === 0 || opened === menu))) {
+                    opened = menu;
+                    const items = Array.from(menu.querySelectorAll('[role="menuitem"]'))
+                        .filter(item => item.closest('[role="menu"]') === menu
+                        && menuAction(item));
+                    if (items.length === 1 && clickable(items[0])) {
+                        const [item] = items;
+                        act(item, menuAction(item));
+                        return;
+                    }
+                }
+                await delay();
+            }
+            throw new Error('この投稿の共有メニューでブックマーク操作を確認できません。');
+        }
+        finally {
+            if (!interrupted() && opened && openMenus().includes(opened) && currentArticle(id, article) === article && accountKey() === account) {
+                opened.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+            }
+        }
+    }
+    async function bookmarkFromShare(article, id, account) {
+        if (sharing)
+            throw new Error('別の投稿の共有メニューを確認しています。完了後に再試行してください。');
+        sharing = true;
+        let interrupted = false;
+        const interrupt = (event) => { if (event.isTrusted)
+            interrupted = true; };
+        const events = ['pointerdown', 'click', 'keydown'];
+        for (const event of events)
+            document.addEventListener(event, interrupt, true);
+        try {
+            let since;
+            await withShareMenu(article, id, account, () => interrupted, (item, state) => {
+                if (state === 'saved')
+                    return;
+                confirmedBookmarks.delete(article);
+                since = Date.now();
+                item.click();
+            });
+            if (since !== undefined) {
+                for (let attempt = 0; attempt < 5; attempt++)
+                    await delay();
+                requireArticle(id, article, account);
+                const response = await sendWithin({ type: 'CHECK_SPECIAL_SAVE_BOOKMARK', postId: id, since }, 10000, 'ブックマーク通信');
+                const current = requireArticle(id, article, account);
+                if (!response?.ok)
+                    throw new Error(response?.error ?? 'Xのブックマーク通信を確認できません。');
+                if (response.observed) {
+                    confirmedBookmarks.set(current, { id, account });
+                    return;
+                }
+                for (let attempt = 0; attempt < 25; attempt++) {
+                    await delay();
+                    const live = requireArticle(id, article, account);
+                    if (control(live, 'removeBookmark'))
+                        return;
+                    if (interrupted)
+                        throw unconfirmed('ブックマーク');
+                    if (control(live, 'bookmark') || openMenus().length)
+                        continue;
+                    await withShareMenu(live, id, account, () => interrupted, (_item, state) => {
+                        if (state !== 'saved')
+                            throw unconfirmed('ブックマーク');
+                    });
+                    confirmedBookmarks.set(live, { id, account });
+                    return;
+                }
+                throw unconfirmed('ブックマーク');
+            }
+            confirmedBookmarks.set(article, { id, account });
+        }
+        finally {
+            for (const event of events)
+                document.removeEventListener(event, interrupt, true);
+            sharing = false;
+        }
+    }
+    async function activateControl(article, id, off, on, label, account) {
+        const live = requireArticle(id, article, account);
         if (control(live, on))
             return;
         const target = control(live, off);
         if (!target && off === 'bookmark') {
-            const response = await chrome.runtime.sendMessage({ type: 'SPECIAL_SAVE_BOOKMARK', postId: id });
-            if (accountKey() !== account)
-                throw new Error('アカウントが変わりました。Xで保存状態を確認してください。');
-            if (!response?.ok || response.verified !== true)
-                throw new Error(response?.error ?? 'Xのブックマーク追加の応答を確認できません。');
-            const updated = currentArticle(id, article);
-            if (updated)
-                confirmedBookmarks.set(updated, { id, account });
-            return;
+            return bookmarkFromShare(live, id, account);
         }
         if (!clickable(target))
             throw unavailable(label);
@@ -129,6 +232,20 @@
                 return;
         }
         throw unconfirmed(label);
+    }
+    async function sendWithin(message, duration, label) {
+        let timer;
+        try {
+            return await Promise.race([
+                chrome.runtime.sendMessage(message),
+                new Promise((_, reject) => {
+                    timer = setTimeout(() => reject(new Error(`${label}の応答が時間切れになりました。Xで状態を確認してください。`)), duration);
+                }),
+            ]);
+        }
+        finally {
+            clearTimeout(timer);
+        }
     }
     async function save(button, status, article, id) {
         if (!enabled()) {
@@ -166,7 +283,7 @@
                     if (!enabled() || accountKey() !== account)
                         throw new Error('アカウントが変わりました。再度お試しください。');
                     showSpecialStatus(id, '指定フォルダへ登録しています...');
-                    const response = await chrome.runtime.sendMessage({ type: 'SPECIAL_SAVE_FOLDER', postId: id });
+                    const response = await sendWithin({ type: 'SPECIAL_SAVE_FOLDER', postId: id }, 65000, 'フォルダ登録');
                     if (accountKey() !== account)
                         throw new Error('アカウントが変わりました。Xで保存状態を確認してください。');
                     if (!response?.ok)
