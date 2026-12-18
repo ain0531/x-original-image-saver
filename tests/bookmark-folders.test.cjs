@@ -125,30 +125,22 @@ test('an API folder GET retries with the verified API CSRF and stops if the acco
     assert.equal(call.init.cache, 'no-store');
   }
 });
-test('post detail clicks only the native add control and waits for X to confirm', async () => {
-  for (const scenario of ['saved', 'success', 'failure']) {
+test('native bookmark confirmation is limited to the current post, account, and click', async () => {
+  for (const ok of [true, false]) {
     const h = folderReader();
-    const href = 'https://x.com/user/status/202';
-    Object.assign(h.context.location, { href, pathname: '/user/status/202' });
-    const link = { href, closest: () => article, querySelector: () => ({}) };
-    let testId = scenario === 'saved' ? 'removeBookmark' : 'bookmark';
-    const button = {
-      closest: () => article,
-      getAttribute: name => name === 'data-testid' ? testId : null,
-      click: () => {
-        assert.equal(testId, 'bookmark');
-        testId = 'removeBookmark'; // X can reflect the operation before the request completes.
-        void h.window.fetch('https://x.com/i/api/graphql/FROM_X/CreateBookmark', {
-          method: 'POST', body: JSON.stringify({ variables: { tweet_id: '202' } }),
-        });
-      },
-    };
-    const article = { querySelectorAll: selector => selector === 'a[href]' ? [link] : selector.includes(`"${testId}"`) ? [button] : [] };
-    h.document.querySelector = () => ({ querySelectorAll: () => [article] });
-    h.replies.push(scenario === 'failure' ? { status: 404 } : { body: { data: { tweet_bookmark_put: 'Done' } } });
-    const result = await h.window.__xOriginalBookmarkOnDetail('202', 'csrf-test');
-    assert.equal(result.ok, scenario !== 'failure');
-    assert.equal(h.calls.length, scenario === 'saved' ? 0 : 1);
+    const since = Date.now();
+    h.replies.push(ok ? { body: { data: { tweet_bookmark_put: 'Done' } } } : { status: 404 });
+    void h.window.fetch('https://x.com/i/api/graphql/FROM_X/CreateBookmark', {
+      method: 'POST', body: JSON.stringify({ variables: { tweet_id: '202' } }),
+    });
+    const confirm = h.window.__xOriginalBookmarkConfirmation;
+    assert.equal((await confirm('303', since)).observed, false);
+    assert.equal((await confirm('202', since + 1000)).observed, false);
+    const result = await confirm('202', since);
+    assert.equal(result.ok, ok);
+    if (ok) assert.equal(result.observed, true);
+    h.document.cookie = 'twid=u%3D43; ct0=csrf-test';
+    assert.equal((await confirm('202', since)).observed, false);
   }
 });
 test('HTTP and GraphQL errors and unknown mutation responses never claim success', async () => {
@@ -257,6 +249,28 @@ test('invalid IDs and mismatched CSRF do not issue mutations', async () => {
   assert.equal((await h.window.__xOriginalBookmarkFolders('add', 'wrong', '10', '202')).ok, false);
   assert.equal(h.calls.length, 0);
 });
+test('folder deadline bounds fetch and prevents readback after a late mutation response', async () => {
+  const h = folderReader(); await h.learn();
+  let now = Date.now();
+  h.context.Date = class extends Date { static now() { return now; } };
+  const deadline = now + 400;
+  let abort, delay;
+  h.context.setTimeout = (callback, ms) => { abort = callback; delay = ms; };
+  const run = () => h.window.__xOriginalBookmarkFolders('add', 'csrf-test', '10', '202', undefined, undefined, undefined, undefined, deadline);
+  let respond;
+  h.replies.push({ wait: new Promise(resolve => { respond = resolve; }), body: { data: { bookmark_collection_tweet_put: 'Done' } } });
+  const pending = run();
+  await flush();
+  assert.equal(h.calls.length, 1);
+  assert.equal(delay, 400);
+  now = deadline;
+  abort();
+  assert.equal(h.calls[0].init.signal.aborted, true);
+  respond();
+  assert.match((await pending).error, /時間切れ/);
+  assert.match((await run()).error, /時間切れ/);
+  assert.equal(h.calls.length, 1);
+});
 test('loaded public chunks discover current operation IDs without evaluating code', async () => {
   const h = folderReader();
   await h.window.fetch('https://x.com/i/api/graphql/USER/UserByScreenName', { headers: h.headers }); h.calls.length = 0;
@@ -274,23 +288,18 @@ test('XHR templates are captured with the same session boundary', async () => {
 });
 const optionsSender = { id: 'test', url: 'chrome-extension://test/options.html' };
 const postSender = { id: 'test', frameId: 0, url: 'https://x.com/home', tab: { id: 1, url: 'https://x.com/home' } };
-test('ordinary bookmark uses an inactive tab for the requested post and closes it on success or failure', async () => {
-  for (const ok of [true, false]) {
-    const h = harness();
-    h.backgroundSnap.pageUrl = 'https://x.com/user/status/202';
-    h.chrome.cookies.getAllCookieStores = async () => [{ id: '0', tabIds: [1, 2] }];
-    h.chrome.scripting.executeScript = async ({ target, world, args }) => {
-      assert.equal(target.tabId, 2);
-      assert.equal(world, 'MAIN');
-      assert.deepEqual(Array.from(args), ['202', 'csrf-test']);
-      return [{ result: { ok, error: 'Xから確認できません' } }];
-    };
-    const result = await h.request({ type: 'SPECIAL_SAVE_BOOKMARK', postId: '202' }, postSender);
-    assert.equal(result.ok, ok);
-    assert.equal(h.createdTabs[0].url, 'https://x.com/i/web/status/202');
-    assert.equal(h.createdTabs[0].active, false);
-    assert.deepEqual(h.removedTabs, [2]);
-  }
+test('normal bookmark status checks run only in the sender tab', async () => {
+  const h = harness(), since = Date.now();
+  h.chrome.scripting.executeScript = async ({ target, world, args }) => {
+    assert.equal(target.tabId, 1);
+    assert.equal(world, 'MAIN');
+    assert.deepEqual(Array.from(args), ['202', since]);
+    return [{ result: { ok: true, observed: true } }];
+  };
+  const result = await h.request({ type: 'CHECK_SPECIAL_SAVE_BOOKMARK', postId: '202', since }, postSender);
+  assert.equal(result.ok, true);
+  assert.equal(result.observed, true);
+  assert.deepEqual(h.createdTabs, []);
 });
 function folderWorker(capture = true) {
   const h = harness(), calls = [];

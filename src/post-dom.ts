@@ -6,6 +6,7 @@
     unlike: ['Unlike', 'いいねを取り消す'],
     bookmark: ['Bookmark', 'Add to Bookmarks', 'ブックマーク', 'ブックマークに追加'],
     removeBookmark: ['Remove Bookmark', 'Remove from Bookmarks', 'ブックマークから削除', 'ブックマークを削除'],
+    share: ['Share', 'Share post', '共有', 'ポストを共有'],
   };
   const boundary = post + ', blockquote, [data-testid="quoteTweet"], [data-testid="card.wrapper"], [data-testid="tweetText"], [role="link"]';
   const owns = (container: Element, node: Element) => {

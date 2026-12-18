@@ -254,7 +254,11 @@ function buttonHarness(active = true, selections = {}) {
     }
     addEventListener(type, listener) { this.listeners[type] = listener; }
     click() { this.listeners.click?.({ preventDefault() {}, stopPropagation() {} }); }
-    remove() { if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this); this.isConnected = false; }
+    dispatchEvent(event) { this.listeners[event.type]?.(event); }
+    remove() {
+      if (this.parent) this.parent.children = this.parent.children.filter(node => node !== this);
+      this.parent = null; this.isConnected = false;
+    }
   }
   const make = id => {
     const article = new Element('article'), link = new Element('a'), group = new Element('div');
@@ -284,18 +288,23 @@ function buttonHarness(active = true, selections = {}) {
     removeEventListener(type, listener) { if (listeners.get(type) === listener) listeners.delete(type); },
   };
   const context = vm.createContext({ document, chrome, window, Element, location: { href: 'https://x.com/home' }, URL, MutationObserver: Observer,
+    KeyboardEvent: class { constructor(type, init) { this.type = type; Object.assign(this, init); } },
     getComputedStyle: element => ({ display: 'block', flexDirection: 'row', ...element.style }),
     setInterval: callback => { intervals.push(callback); return intervals.length; }, clearInterval() {},
-    setTimeout: (callback, ms) => { const id = ++nextTimer; if (ms === 100) queueMicrotask(callback); else timeouts.set(id, callback); return id; }, clearTimeout: id => timeouts.delete(id),
+    setTimeout: (callback, ms) => { const id = ++nextTimer; if (ms === 100) queueMicrotask(callback); else timeouts.set(id, { callback, ms }); return id; }, clearTimeout: id => timeouts.delete(id),
   });
   vm.runInContext(fs.readFileSync('dist/post-dom.js', 'utf8'), context);
   vm.runInContext(fs.readFileSync('dist/post-buttons.js', 'utf8'), context);
-  const runScheduled = () => {
-    for (const [id, callback] of [...timeouts]) { timeouts.delete(id); callback(); }
+  const runScheduled = (duration = 80) => {
+    for (const [id, { callback, ms }] of [...timeouts]) {
+      if (ms !== duration) continue;
+      timeouts.delete(id); callback();
+    }
   };
   return {
     articles, requests, document, chrome, context, make, overlays, listeners, get observer() { return observer; },
     set active(value) { active = value; }, tick: () => intervals[0](),
+    runTimeout: runScheduled,
     mutate(records = [{ type: 'childList' }]) { observer.callback(records); runScheduled(); },
     resize() { listeners.get('resize')(); runScheduled(); },
   };
@@ -380,19 +389,7 @@ test('partial failure is reported and retry does not undo the successful action'
   article.controls.bookmark.fail = false; row.children[0].click(); await flush();
   assert.deepEqual(article.clicks, ['like', 'bookmark', 'bookmark']); assert.deepEqual(h.requests, []);
 });
-test('missing controls use the bookmark fallback and report an unconfirmed response', async () => {
-  const h = buttonHarness(), article = h.articles[0], row = rows(article)[0];
-  h.chrome.runtime.sendMessage = async message => { h.requests.push(message); return { ok: true }; };
-  article.controls.bookmark.remove(); row.children[0].click(); await flush();
-  assert.match(row.children[1].textContent, /ブックマーク追加の応答を確認できません/);
-  assert.equal(h.requests.length, 1);
-  assert.equal(h.requests[0].type, 'SPECIAL_SAVE_BOOKMARK');
-  assert.equal(row.children[0].getAttribute('aria-pressed'), 'false');
-});
-test('a share menu with a normal bookmark action stays closed while fallback and folder registration run', async () => {
-  const h = buttonHarness(true, { login: { id: '10', name: '資料' } });
-  h.articles.push(h.make('202')); h.mutate();
-  const article = h.articles[1], row = rows(article)[0];
+function shareMenu(h, article, { reflect = true } = {}) {
   article.controls.bookmark.remove();
   const share = h.document.createElement('button');
   share.setAttribute('data-testid', 'share');
@@ -400,39 +397,78 @@ test('a share menu with a normal bookmark action stays closed while fallback and
   const menu = h.document.createElement('div'), item = h.document.createElement('div');
   menu.setAttribute('role', 'menu');
   item.setAttribute('role', 'menuitem');
-  item.textContent = 'ブックマークに追加';
-  item.listeners.click = () => article.clicks.push('menuBookmark');
   menu.append(item);
-  share.listeners.click = () => { article.clicks.push('share'); h.overlays.append(menu); };
-
+  let saved = false;
+  menu.addEventListener('keydown', event => { if (event.key === 'Escape') menu.remove(); });
+  item.listeners.click = () => {
+    article.clicks.push(saved ? 'removeFromMenu' : 'menuBookmark');
+    if (reflect) saved = !saved;
+    menu.remove();
+  };
+  share.listeners.click = () => {
+    article.clicks.push('share');
+    item.textContent = saved ? 'ブックマークを削除' : 'ブックマークに追加';
+    h.overlays.append(menu);
+  };
+}
+test('missing bookmark and share controls surface a reason without asking for a new tab', async () => {
+  const h = buttonHarness(), article = h.articles[0], row = rows(article)[0];
+  article.controls.bookmark.remove();
+  row.children[0].click(); await flush();
+  assert.match(row.children[1].textContent, /ブックマーク・共有の操作ボタンを確認できません/);
+  assert.deepEqual(h.requests, []);
+  assert.equal(row.children[0].getAttribute('aria-pressed'), 'false');
+});
+test('the target share menu verifies the bookmark before folder registration and never toggles it off', async () => {
+  const h = buttonHarness(true, { login: { id: '10', name: '資料' } });
+  h.articles.push(h.make('202')); h.mutate();
+  const article = h.articles[1], row = rows(article)[0];
+  shareMenu(h, article);
   h.chrome.runtime.sendMessage = async message => {
     h.requests.push(message);
-    return message.type === 'SPECIAL_SAVE_BOOKMARK' ? { ok: true, verified: true }
+    return message.type === 'CHECK_SPECIAL_SAVE_BOOKMARK' ? { ok: true, observed: false }
       : { ok: true, configured: true, folder: { id: '10', name: '資料' } };
   };
-  row.children[0].click(); await flush();
-  assert.deepEqual(article.clicks, ['like']);
+  row.children[0].click(); row.children[0].click(); await flush();
+  assert.deepEqual(article.clicks, ['like', 'share', 'menuBookmark', 'share']);
   assert.deepEqual(h.articles[0].clicks, []);
   assert.equal(h.overlays.children.length, 0);
   assert.deepEqual(h.requests.map(({ type, postId }) => [type, postId]), [
-    ['SPECIAL_SAVE_BOOKMARK', '202'], ['SPECIAL_SAVE_FOLDER', '202'],
+    ['CHECK_SPECIAL_SAVE_BOOKMARK', '202'], ['SPECIAL_SAVE_FOLDER', '202'],
   ]);
   assert.match(row.children[1].textContent, /フォルダ「資料」に登録済み/);
+  row.children[0].click(); await flush();
+  assert.deepEqual(article.clicks, ['like', 'share', 'menuBookmark', 'share', 'share']);
+  assert.equal(h.overlays.children.length, 0);
 });
-test('a detail bookmark failure stays visible and prevents folder registration', async () => {
-  const h = buttonHarness(true, { login: { id: '10', name: '資料' } });
-  const article = h.articles[0], row = rows(article)[0];
-  const error = '投稿詳細にブックマークボタンが見つかりません。';
-  article.controls.bookmark.remove();
-  h.chrome.runtime.sendMessage = async message => {
-    h.requests.push(message);
-    return { ok: false, error };
-  };
-  row.children[0].click(); await flush(); h.mutate();
-  assert.deepEqual(h.requests.map(({ type, postId }) => [type, postId]), [['SPECIAL_SAVE_BOOKMARK', '101']]);
+test('a preexisting menu stays untouched and blocks the share fallback', async () => {
+  const h = buttonHarness(), article = h.articles[0], row = rows(article)[0];
+  shareMenu(h, article);
+  const other = h.document.createElement('div'), item = h.document.createElement('div');
+  other.setAttribute('role', 'menu'); item.setAttribute('role', 'menuitem'); item.textContent = 'ブックマークに追加';
+  item.listeners.click = () => assert.fail('clicked the other menu');
+  other.append(item); h.overlays.append(other);
+  row.children[0].click(); await flush();
   assert.deepEqual(article.clicks, ['like']);
-  assert.equal(row.children[1].textContent, error);
-  assert.equal(row.children[0].getAttribute('aria-pressed'), 'false');
+  assert.deepEqual(h.overlays.children, [other]);
+  assert.match(row.children[1].textContent, /開いているメニューを閉じて/);
+});
+test('unconfirmed menu state or failed native communication prevents folder registration', async () => {
+  for (const nativeFailure of [false, true]) {
+    const h = buttonHarness(true, { login: { id: '10', name: '資料' } });
+    const article = h.articles[0], row = rows(article)[0];
+    shareMenu(h, article, { reflect: nativeFailure });
+    h.chrome.runtime.sendMessage = async message => {
+      h.requests.push(message);
+      return nativeFailure ? { ok: false, error: 'Xの通常ブックマーク通信が失敗しました。' } : { ok: true, observed: false };
+    };
+    row.children[0].click(); await flush(); h.mutate();
+    assert.deepEqual(h.requests.map(({ type }) => type), ['CHECK_SPECIAL_SAVE_BOOKMARK']);
+    assert.equal(article.clicks.filter(click => click === 'menuBookmark').length, 1);
+    assert.equal(h.overlays.children.length, 0);
+    assert.match(row.children[1].textContent, nativeFailure ? /通信が失敗/ : /ブックマークの反映を確認できません/);
+    assert.equal(row.children[0].getAttribute('aria-pressed'), 'false');
+  }
 });
 test('disabling extension removes its buttons and disconnects the observer', () => {
   const h = buttonHarness(); h.active = false; h.tick();
@@ -466,7 +502,7 @@ test('local save monitors its job until completion and exposes download failures
     return { ok: true, job: { id: 'job', status: done ? 'review' : 'running', endedBy: 'current-post', issues: [] }, busy: !done, stats: { success: 0, skipped: 0, failed: done ? 1 : 0 }, failures: done ? ['A: NETWORK_FAILED'] : [] };
   };
   button.click(); await flush(); assert.equal(button.disabled, true);
-  h.mutate(); await flush();
+  h.runTimeout(500); await flush();
   assert.equal(h.requests[1].type, 'GET_LOCAL_SAVE_STATUS'); assert.equal(h.requests[1].jobId, 'job');
   assert.equal(h.requests[1].postId, '101'); assert.equal(button.disabled, false);
   assert.match(row.children[3].textContent, /NETWORK_FAILED/);
@@ -540,4 +576,14 @@ test('a row replaced while the folder request is pending keeps its error visible
   assert.match(rows(next)[0].children[1].textContent, /指定フォルダへ登録しています/);
   finish({ ok: false, error: '指定フォルダに含まれていません' }); await flush(); h.mutate();
   assert.match(rows(next)[0].children[1].textContent, /フォルダ登録.*含まれていません/);
+});
+test('a stalled folder response releases the post button and reports timeout', async () => {
+  const h = buttonHarness(true, { login: { id: '10', name: '資料' } });
+  const row = rows(h.articles[0])[0];
+  h.chrome.runtime.sendMessage = () => new Promise(() => {});
+  row.children[0].click(); await flush();
+  assert.match(row.children[1].textContent, /指定フォルダへ登録しています/);
+  h.runTimeout(65000); await flush();
+  assert.equal(row.children[0].disabled, false);
+  assert.match(row.children[1].textContent, /フォルダ登録の応答が時間切れ/);
 });

@@ -1,7 +1,7 @@
 // MAIN world: use the logged-in Web client's configuration. Never export credentials.
 (() => {
   const host = window as any;
-  const version = 12;
+  const version = 13;
   if (host.__xOriginalBookmarkFolders?.version === version) return;
   const request = window.fetch.bind(window);
   type Config = { url: string; variables: Record<string, unknown>; features?: Record<string, boolean>; method?: 'POST'; queryId?: string };
@@ -15,6 +15,25 @@
   const session = () => cookie('twid') + ':' + cookie('ct0');
   const userId = () => { try { return /^"?u=(\d+)"?$/.exec(decodeURIComponent(cookie('twid')))?.[1]; } catch { return; } };
   const reset = () => { const next = session(); if (next !== account) { account = next; headers = undefined; configs.clear(); folderReads.clear(); nativeBookmarks.clear(); } };
+  host.__xOriginalBookmarkConfirmation = async (id: string, since: number) => {
+    reset();
+    const initial = session();
+    const native = nativeBookmarks.get(id);
+    if (!native || native.account !== initial || native.at < since) return { ok: true, observed: false };
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        native.finished,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Xのブックマーク保存が時間切れになりました。')), 7000);
+        }),
+      ]);
+      if (session() !== initial) throw new Error('Xのアカウントが変わりました。');
+      return { ok: true, observed: true };
+    } catch (error) {
+      return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    } finally { clearTimeout(timer); }
+  };
   function bookmarkTicket(raw: string, body: unknown) {
     if (operationOf(raw) !== 'CreateBookmark' || typeof body !== 'string') return;
     try {
@@ -145,21 +164,22 @@
   // Reads are idempotent, so retry those with backoff; mutations are never resent.
   const transient = (errors: any[]) => errors.length > 0 && errors.every(error => String(error?.extensions?.code ?? error?.code) === '29');
   const hasFolderItems = (body: any) => Array.isArray(body?.data?.viewer?.user_results?.result?.bookmark_collections_slice?.items);
-  async function json(url: string, init: RequestInit, stage: string, usable: (body: any) => boolean, check: () => void): Promise<any> {
+  async function json(url: string, init: RequestInit, stage: string, usable: (body: any) => boolean, check: () => void, deadline: number): Promise<any> {
     const delays = init.method && init.method !== 'GET' ? [] : [500, 1500, 3000, 6000];
     for (let attempt = 0; ; attempt++) {
       check();
-      try { return await jsonOnce(url, init, stage, usable); }
+      try { return await jsonOnce(url, init, stage, usable, deadline); }
       catch (error) {
+        check();
         if (!(error instanceof TransientError) || !delays.length) throw error;
         if (attempt >= delays.length) throw new Error(`${error.message}。Xの応答が回復してから再試行してください。`);
-        await new Promise<void>(resolve => setTimeout(resolve, delays[attempt]));
+        await new Promise<void>(resolve => setTimeout(resolve, Math.min(delays[attempt], deadline - Date.now())));
       }
     }
   }
   class TransientError extends Error {}
-  async function jsonOnce(url: string, init: RequestInit, stage: string, usable: (body: any) => boolean): Promise<any> {
-    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
+  async function jsonOnce(url: string, init: RequestInit, stage: string, usable: (body: any) => boolean, deadline: number): Promise<any> {
+    const controller = new AbortController(), timer = setTimeout(() => controller.abort(), Math.min(15000, deadline - Date.now()));
     try {
       const requestHeaders = new Headers(init.headers); requestHeaders.set('content-type', 'application/json');
       const response = await request(url, { ...init, headers: requestHeaders, signal: controller.signal, redirect: 'error' });
@@ -185,7 +205,7 @@
     if (config.features) url.searchParams.set('features', JSON.stringify(config.features));
     return { url, init: {} };
   }
-  async function discover(required: string): Promise<void> {
+  async function discover(required: string, check: () => void, deadline: number): Promise<void> {
     if (configs.has(required) && headers) return;
     const scriptUrls = Array.from(document.scripts, script => script.src);
     const candidates = [...scriptUrls, ...performance.getEntriesByType('resource').map(item => item.name)];
@@ -210,12 +230,16 @@
       try { const url = new URL(raw); return url.origin === 'https://abs.twimg.com' && /^\/responsive-web\/[A-Za-z0-9_./~-]+\.js$/.test(url.pathname) && !url.search && /Bookmark/.test(url.pathname); } catch { return false; }
     }).sort((a, b) => Number(!a.includes('shared~bundle.BookmarkFolders~bundle.Bookmarks.')) - Number(!b.includes('shared~bundle.BookmarkFolders~bundle.Bookmarks.'))).slice(0, 12);
     for (const asset of assets) {
-      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), 15000);
+      check();
+      const controller = new AbortController(), timer = setTimeout(() => controller.abort(), Math.min(15000, deadline - Date.now()));
       let source: string;
       try {
         const response = await request(asset, { credentials: 'omit', redirect: 'error', signal: controller.signal });
         if (!response.ok) continue;
         source = await response.text();
+      } catch (error) {
+        check();
+        throw error;
       } finally { clearTimeout(timer); }
       for (const operation of ['BookmarkFoldersSlice', 'bookmarkTweetToFolder']) {
         if (configs.has(operation)) continue;
@@ -232,7 +256,7 @@
     }
   }
   let busy = false;
-  host.__xOriginalBookmarkFolders = async (operation: string, expectedCsrf: string, folderId?: string, postId?: string, templates?: Record<string, Config>, expectedUserId?: string, nativeHeaders?: Record<string, string>, apiCsrf?: string) => {
+  host.__xOriginalBookmarkFolders = async (operation: string, expectedCsrf: string, folderId?: string, postId?: string, templates?: Record<string, Config>, expectedUserId?: string, nativeHeaders?: Record<string, string>, apiCsrf?: string, deadline = Infinity) => {
     if (busy) return { ok: false, error: 'フォルダ操作中です。完了してから再試行してください。' };
     busy = true;
     try {
@@ -245,6 +269,7 @@
         }
       }
       const check = () => {
+        if (Date.now() >= deadline) throw new Error('Xのフォルダ操作が時間切れになりました。');
         if (!expectedCsrf || cookie('ct0') !== expectedCsrf || session() !== initial || expectedUserId && userId() !== expectedUserId) throw new Error('Xのアカウントが変わりました。再読み込みしてください。');
         const delegated = headers?.get('x-act-as-user-id');
         if (delegated && delegated !== userId()) throw new Error('Xの操作対象アカウントとログイン中のアカウントが一致しません。代理操作ではフォルダ登録先を確認できません。');
@@ -274,7 +299,7 @@
         configs.set(name, { url: url.origin + url.pathname, variables: typeof seed.variables?.count === 'number' ? { count: seed.variables.count } : {}, features, method: seed.method === 'POST' ? 'POST' : undefined, queryId });
       }
       if (operation !== 'list' && operation !== 'add') throw new Error('フォルダ操作が不正です。');
-      await discover(operation === 'list' ? 'BookmarkFoldersSlice' : 'bookmarkTweetToFolder'); check();
+      await discover(operation === 'list' ? 'BookmarkFoldersSlice' : 'bookmarkTweetToFolder', check, deadline); check();
       const config = configs.get(operation === 'list' ? 'BookmarkFoldersSlice' : 'bookmarkTweetToFolder');
       if (!config && ['', postId ?? ''].some(key => {
         const read = folderReads.get(key);
@@ -294,7 +319,7 @@
           delete variables.tweet_id;
           if (cursor) variables.cursor = cursor;
           const { url, init } = folderListRequest(config, variables);
-          const body = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ一覧取得', hasFolderItems, check);
+          const body = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ一覧取得', hasFolderItems, check, deadline);
           check();
           checkViewer(body);
           const slice = body.data?.viewer?.user_results?.result?.bookmark_collections_slice;
@@ -315,18 +340,18 @@
       if (native && native.account === initial && Date.now() - native.at < 30000) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
-          await Promise.race([native.finished, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Xの通常ブックマーク保存が時間切れになりました。')), 15000); })]);
+          await Promise.race([native.finished, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Xの通常ブックマーク保存が時間切れになりました。')), Math.min(15000, deadline - Date.now())); })]);
         } finally { clearTimeout(timer); }
         check();
       }
-      await discover('BookmarkFoldersSlice'); check();
+      await discover('BookmarkFoldersSlice', check, deadline); check();
       const listConfig = configs.get('BookmarkFoldersSlice');
       if (!listConfig) throw new Error('フォルダ登録を確認するための情報を取得できません。');
       check();
       const endpoint = new URL(config.url);
       const mutationHeaders = requestHeaders(endpoint);
       const queryId = config.queryId ?? (endpoint.origin === location.origin ? routeId(endpoint) : undefined);
-      const body = await json(config.url, { method: 'POST', credentials: 'include', headers: mutationHeaders, body: JSON.stringify({ variables: { bookmark_collection_id: folderId, tweet_id: postId }, features: config.features, queryId }) }, 'フォルダ登録', value => value?.data?.bookmark_collection_tweet_put === 'Done', check);
+      const body = await json(config.url, { method: 'POST', credentials: 'include', headers: mutationHeaders, body: JSON.stringify({ variables: { bookmark_collection_id: folderId, tweet_id: postId }, features: config.features, queryId }) }, 'フォルダ登録', value => value?.data?.bookmark_collection_tweet_put === 'Done', check, deadline);
       check();
       if (body.data?.bookmark_collection_tweet_put !== 'Done') throw new Error('指定フォルダへの登録を確認できません。Xで状態を確認して再試行してください。');
       // X's native folder picker requests tweet_id and reads contains_requested_tweet.
@@ -337,7 +362,7 @@
         for (let page = 0; page < 100; page++) {
           check();
           const { url, init } = folderListRequest(listConfig, { tweet_id: postId, ...(cursor ? { cursor } : {}) });
-          const verified = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ登録確認', hasFolderItems, check);
+          const verified = await json(url.href, { ...init, credentials: 'include', headers: requestHeaders(url), cache: 'no-store' }, 'フォルダ登録確認', hasFolderItems, check, deadline);
           check();
           checkViewer(verified);
           const slice = verified.data?.viewer?.user_results?.result?.bookmark_collections_slice;
@@ -351,53 +376,11 @@
           if (typeof cursor !== 'string' || seen.has(cursor) || page === 99) throw new Error('フォルダ所属の確認を最後まで取得できません。');
           seen.add(cursor);
         }
-        if (attempt < 2) await new Promise<void>(resolve => setTimeout(resolve, 300));
+        if (attempt < 2) await new Promise<void>(resolve => setTimeout(resolve, Math.min(300, deadline - Date.now())));
       }
       throw new Error('Xから追加完了の応答がありましたが、指定フォルダ内に投稿を確認できません。再試行してください。');
     } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
     finally { busy = false; }
   };
   host.__xOriginalBookmarkFolders.version = version;
-  host.__xOriginalBookmarkOnDetail = async (id: string, csrf: string) => {
-    const initial = session();
-    const isTarget = () => location.pathname.match(/\/status\/(\d+)\/?$/)?.[1] === id;
-    const check = () => {
-      if (!isTarget() || !csrf || cookie('ct0') !== csrf || session() !== initial) throw new Error('投稿・アカウントが変わりました。再度お試しください。');
-    };
-    const action = (saved: boolean) => {
-      const dom = globalThis.__xPostDom;
-      const article = dom?.postContainers(dom.timelineRoot(document)).find(candidate => dom.postId(candidate) === id);
-      return article ? dom.control(article, saved ? 'removeBookmark' : 'bookmark') : undefined;
-    };
-    const delay = () => new Promise<void>(resolve => setTimeout(resolve, 100));
-    try {
-      check();
-      for (let attempt = 0; attempt < 80; attempt++) {
-        check();
-        if (action(true)) return { ok: true };
-        const button = action(false);
-        if (button && !(button as HTMLButtonElement).disabled && button.getAttribute('aria-disabled') !== 'true') {
-          reset();
-          nativeBookmarks.delete(id);
-          button.click();
-          for (let pending = 0; pending < 100; pending++) {
-            check();
-            const ticket = nativeBookmarks.get(id);
-            if (ticket?.account !== initial) { await delay(); continue; }
-            let timer: ReturnType<typeof setTimeout> | undefined;
-            try {
-              await Promise.race([ticket.finished, new Promise<never>((_, reject) => {
-                timer = setTimeout(() => reject(new Error('Xのブックマーク保存が時間切れになりました。')), 10000);
-              })]);
-            } finally { clearTimeout(timer); }
-            check();
-            return { ok: true };
-          }
-          throw new Error('投稿詳細からのブックマーク通信を確認できません。Xで保存状態を確認してください。');
-        }
-        await delay();
-      }
-      throw new Error('投稿詳細にブックマークボタンが見つかりません。');
-    } catch (error) { return { ok: false, error: error instanceof Error ? error.message : String(error) }; }
-  };
 })();
